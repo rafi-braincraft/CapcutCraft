@@ -6,11 +6,12 @@ nonisolated final class CameraEngine: NSObject, AVCaptureFileOutputRecordingDele
     private let movie = AVCaptureMovieFileOutput()
     private let queue = DispatchQueue(label: "camera")
     private var done: (@Sendable (URL?) -> Void)?
+    private var level: AVCaptureDevice.RotationCoordinator?
 
-    func start(front: Bool) async throws {
+    @discardableResult func start(front: Bool) async throws -> AVCaptureDevice {
         guard await AVCaptureDevice.requestAccess(for: .video) else { throw EngineError("Allow the camera in Settings to record.") }
         let mic = await AVCaptureDevice.requestAccess(for: .audio)
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+        return try await withCheckedThrowingContinuation { (c: CheckedContinuation<AVCaptureDevice, Error>) in
             queue.async { [self] in
                 session.beginConfiguration()
                 session.sessionPreset = .high
@@ -29,13 +30,16 @@ nonisolated final class CameraEngine: NSObject, AVCaptureFileOutputRecordingDele
                 }
                 session.commitConfiguration()
                 session.startRunning()
-                c.resume()
+                level = AVCaptureDevice.RotationCoordinator(device: cam, previewLayer: nil)
+                c.resume(returning: cam)
             }
         }
     }
     func stop() { queue.async { [self] in session.stopRunning() } }
     func record(_ finished: @escaping @Sendable (URL?) -> Void) {
         done = finished
+        // The screen stays upright, but the clip should be level however the phone is held.
+        if let v = movie.connection(with: .video), let a = level?.videoRotationAngleForHorizonLevelCapture, v.isVideoRotationAngleSupported(a) { v.videoRotationAngle = a }
         movie.startRecording(to: URL.temporaryDirectory.appendingPathComponent("take-\(UUID().uuidString.prefix(8)).mov"), recordingDelegate: self)
     }
     func finish() { movie.stopRecording() }
@@ -48,14 +52,28 @@ nonisolated final class CameraEngine: NSObject, AVCaptureFileOutputRecordingDele
 
 struct CameraPreview: UIViewRepresentable {
     let session: AVCaptureSession
-    final class V: UIView { override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self } }
+    let device: AVCaptureDevice?
+    final class V: UIView {
+        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
+        private var level: AVCaptureDevice.RotationCoordinator?, watch: NSKeyValueObservation?
+        /// Keeps the preview upright on iPad, where the screen itself can turn.
+        func follow(_ device: AVCaptureDevice?) {
+            guard let device, level?.device !== device else { return }
+            let l = layer as! AVCaptureVideoPreviewLayer, c = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: l)
+            level = c
+            watch = c.observe(\.videoRotationAngleForHorizonLevelPreview, options: [.initial, .new]) { [weak self] c, _ in
+                let angle = c.videoRotationAngleForHorizonLevelPreview
+                Task { @MainActor [weak self] in if let k = (self?.layer as? AVCaptureVideoPreviewLayer)?.connection, k.isVideoRotationAngleSupported(angle) { k.videoRotationAngle = angle } }
+            }
+        }
+    }
     func makeUIView(context: Context) -> V {
         let v = V(), l = v.layer as! AVCaptureVideoPreviewLayer
         l.session = session
         l.videoGravity = .resizeAspectFill
         return v
     }
-    func updateUIView(_ v: V, context: Context) {}
+    func updateUIView(_ v: V, context: Context) { v.follow(device) }
 }
 
 struct CameraView: View {
@@ -64,6 +82,7 @@ struct CameraView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var engine = CameraEngine()
     @State private var front = false
+    @State private var device: AVCaptureDevice?
     @State private var ready = false
     @State private var problem: String?
     @State private var takes: [URL] = []
@@ -77,7 +96,7 @@ struct CameraView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            if ready { CameraPreview(session: engine.session).ignoresSafeArea() }
+            if ready { CameraPreview(session: engine.session, device: device).ignoresSafeArea() }
             if let problem { ContentUnavailableView("Camera unavailable", systemImage: "camera.badge.ellipsis", description: Text(problem)) }
             VStack {
                 HStack {
@@ -127,7 +146,7 @@ struct CameraView: View {
     private func button(_ icon: String, _ label: String, _ act: @escaping () -> Void) -> some View {
         Button(action: act) { Image(systemName: icon).font(.title3).frame(width: 44, height: 44).background(.black.opacity(0.4), in: .circle) }.buttonStyle(.plain).accessibilityLabel(label)
     }
-    private func open() async { do { try await engine.start(front: front); ready = true; problem = nil } catch { problem = error.localizedDescription } }
+    private func open() async { do { device = try await engine.start(front: front); ready = true; problem = nil } catch { problem = error.localizedDescription } }
     private func record() {
         if recording { engine.finish(); return }
         began = Date()

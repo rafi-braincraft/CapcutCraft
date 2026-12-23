@@ -8,14 +8,16 @@ import UniformTypeIdentifiers
 nonisolated enum MediaKit {
     // MARK: Import
 
-    /// Copies a file into the project and reads what the engine needs to know about it.
-    static func add(_ url: URL, to folder: URL, name: String? = nil) async throws -> MediaRef {
+    /// Brings a file into the project and reads what the engine needs to know about it. Files from the app's own
+    /// temporary folder are moved, so they never take up space twice.
+    @concurrent static func add(_ url: URL, to folder: URL, name: String? = nil) async throws -> MediaRef {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension.lowercased()
         let file = "\(UUID().uuidString.prefix(12)).\(ext)"
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent(file))
+        let to = folder.appendingPathComponent(file)
+        if url.deletingLastPathComponent().standardizedFileURL == URL.temporaryDirectory.standardizedFileURL { try FileManager.default.moveItem(at: url, to: to) } else { try FileManager.default.copyItem(at: url, to: to) }
         do {
             return try await probe(file, in: folder, name: name ?? url.deletingPathExtension().lastPathComponent)
         } catch {
@@ -24,7 +26,14 @@ nonisolated enum MediaKit {
         }
     }
 
-    static func probe(_ file: String, in folder: URL, name: String) async throws -> MediaRef {
+    /// Clears what interrupted exports, recordings and imports left behind, once, at launch. The list is read right
+    /// away and deleted later, so nothing made after launch is touched.
+    static let sweep: Void = {
+        let old = (try? FileManager.default.contentsOfDirectory(at: .temporaryDirectory, includingPropertiesForKeys: nil)) ?? []
+        Task.detached(priority: .background) { for f in old where f.lastPathComponent != "TemporaryItems" { try? FileManager.default.removeItem(at: f) } }
+    }()
+
+    @concurrent static func probe(_ file: String, in folder: URL, name: String) async throws -> MediaRef {
         let url = folder.appendingPathComponent(file)
         if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
             guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
@@ -60,7 +69,7 @@ nonisolated enum MediaKit {
         guard CGImageDestinationFinalize(out) else { throw EngineError("Couldn't save the image.") }
     }
 
-    static func extractAudio(_ file: String, in folder: URL, name: String) async throws -> MediaRef {
+    @concurrent static func extractAudio(_ file: String, in folder: URL, name: String) async throws -> MediaRef {
         let asset = AVURLAsset(url: folder.appendingPathComponent(file))
         guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else { throw EngineError("This clip has no sound.") }
         guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { throw EngineError("Couldn't extract the sound.") }
@@ -96,7 +105,7 @@ nonisolated enum MediaKit {
     static func blankVideo() async throws -> URL { try await blankTask.value }
 
     /// Renders part of a video backwards, a second at a time so memory stays flat.
-    static func reverse(_ media: MediaRef, from start: Double, length: Double, in folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> MediaRef {
+    @concurrent static func reverse(_ media: MediaRef, from start: Double, length: Double, in folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> MediaRef {
         let asset = AVURLAsset(url: folder.appendingPathComponent(media.file))
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw EngineError("There's no video to reverse.") }
         let (size, m) = try await track.load(.naturalSize, .preferredTransform)
@@ -129,12 +138,19 @@ nonisolated enum MediaKit {
         return try await probe(file, in: folder, name: media.name)
     }
 
-    static func frame(_ media: MediaRef, at t: Double, in folder: URL) async throws -> CGImage {
+    @concurrent static func frame(_ media: MediaRef, at t: Double, in folder: URL) async throws -> CGImage {
         let g = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(media.file)))
         g.appliesPreferredTrackTransform = true
         g.requestedTimeToleranceBefore = .zero
         g.requestedTimeToleranceAfter = cm(0.1)
         return try await g.image(at: cm(min(t, max(media.duration - 0.05, 0)))).image
+    }
+
+    /// The clip's own picture at a source time, before any edits.
+    @concurrent static func picture(_ c: Clip, at t: Double, in folder: URL) async throws -> CGImage {
+        guard c.isImage else { return try await frame(c.media, at: t, in: folder) }
+        guard let i = SceneRenderer.still(c.media.file, in: folder), let made = SceneRenderer.context.createCGImage(i, from: i.extent) else { throw EngineError("Couldn't read the photo.") }
+        return made
     }
 }
 
@@ -177,6 +193,7 @@ nonisolated final class FrameWriter: @unchecked Sendable {
     @ObservationIgnored private var thumbs: [String: CGImage] = [:]
     @ObservationIgnored private var waves: [String: [Float]] = [:]
     @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var announcing = false
     @ObservationIgnored private var generators: [String: AVAssetImageGenerator] = [:]
     let folder: URL
 
@@ -217,7 +234,14 @@ nonisolated final class FrameWriter: @unchecked Sendable {
         guard let image else { return }
         if thumbs.count > 600 { thumbs.removeAll() }
         thumbs[key] = image
-        version += 1
+        announce()
+    }
+
+    /// Pictures that arrive close together redraw the timeline once.
+    private func announce() {
+        guard !announcing else { return }
+        announcing = true
+        Task { try? await Task.sleep(for: .milliseconds(50)); announcing = false; version += 1 }
     }
 
     /// Peaks at 40 per second.
@@ -227,7 +251,7 @@ nonisolated final class FrameWriter: @unchecked Sendable {
         let url = folder.appendingPathComponent(media.file)
         Task {
             waves[media.file] = (try? await AudioLab.samples(url, rate: 8000)).map { AudioLab.peaks($0, per: 200) } ?? []
-            version += 1
+            announce()
         }
         return nil
     }

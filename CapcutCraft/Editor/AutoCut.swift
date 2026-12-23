@@ -12,9 +12,16 @@ nonisolated struct EditStyle: Identifiable, Sendable {
     var ratio: CanvasRatio
     var music: String?
     var title: TextStyle
+    var category = "Original"
+    /// A text design to use for the title, and the words that go in it.
+    var design: String? = nil
+    var words = ""
+    /// Templates are designed at 0.7; the single effects in the original styles are used lightly.
+    var effectAmount: Double { category != "Original" ? 0.7 : effect == "Letterbox" ? 0.8 : 0.35 }
     var id: String { name }
 
-    static let all: [EditStyle] = [
+    static var all: [EditStyle] { VideoTemplates.all }
+    static let originals: [EditStyle] = [
         EditStyle(name: "Beat drop", blurb: "Fast cuts on every beat", pace: [1, 0.5, 0.5, 1], look: "Slide film", transitions: ["Zoom in", "Whip pan", "Flash"],
                   effect: "Shake", motion: true, ratio: .r9x16, music: "Kick beat", title: TextStyle(font: "Futura-CondensedExtraBold", size: 0.15, strokeWidth: 0.12)),
         EditStyle(name: "Slow story", blurb: "Long holds, soft dissolves", pace: [3.5, 3], look: "Linen", transitions: ["Dissolve", "Blur"],
@@ -60,8 +67,10 @@ nonisolated struct EditStyle: Identifiable, Sendable {
             p.clips.append(c)
         }
         let total = p.duration
-        if let effect { p.effects = [EffectItem(name: effect, start: 0, duration: total, amount: effect == "Letterbox" ? 0.8 : 0.35)] }
-        if !text.isEmpty {
+        if let effect { p.effects = [EffectItem(name: effect, start: 0, duration: total, amount: effectAmount)] }
+        if let design, let d = TextTemplates.named(design) {
+            p.texts = d.items(in: p, at: 0.1, length: min(3.5, total - 0.1), main: text.isEmpty ? words : text)
+        } else if !text.isEmpty {
             var t = TextItem(text: text, start: 0.1, duration: min(2.5, total), style: title)
             t.animIn = AnimationRef(name: "Pop", duration: 0.4)
             t.animOut = AnimationRef(name: "Fade", duration: 0.3)

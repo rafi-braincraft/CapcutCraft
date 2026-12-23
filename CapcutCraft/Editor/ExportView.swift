@@ -11,6 +11,7 @@ struct ExportView: View {
     @State private var gif = false
     @State private var jpeg = true
     @State private var progress: Double?
+    @State private var again = false
     @State private var result: URL?
     @State private var saved = false
     @State private var error: String?
@@ -32,7 +33,7 @@ struct ExportView: View {
                 VStack(spacing: 10) {
                     ProgressView(value: p)
                     Text("\(Int(p * 100))%").font(.title2.monospacedDigit().bold())
-                    Text("Keep the app open until this finishes.").font(.footnote).foregroundStyle(Theme.dim)
+                    Text(again ? "This started over because the app left the screen. Keep it open until it finishes." : "Keep the app open until this finishes.").font(.footnote).foregroundStyle(Theme.dim).multilineTextAlignment(.center)
                     Button("Cancel") { job?.cancel(); exporter?.cancel() }.frame(minHeight: 44)
                 }
             } else if let result {
@@ -44,7 +45,7 @@ struct ExportView: View {
             } else {
                 if project.isPhoto {
                     row("Format") { Picker("Format", selection: $jpeg) { Text("JPEG").tag(true); Text("PNG").tag(false) }.pickerStyle(.segmented) }
-                    row("Size") { Picker("Size", selection: $settings.shortSide) { ForEach([1080, 1440, 2160], id: \.self) { Text(verbatim: "\($0)").tag($0) } }.pickerStyle(.segmented) }
+                    row("Size") { Picker("Size", selection: $settings.shortSide) { let full = project.photoSide; if let full { Text("Full").tag(full) }; ForEach([1080, 1440, 2160].filter { $0 != full }, id: \.self) { (n: Int) in Text(verbatim: "\(n)").tag(n) } }.pickerStyle(.segmented) }
                 } else {
                     row("Format") { Picker("Format", selection: $gif) { Text("Video").tag(false); Text("GIF").tag(true) }.pickerStyle(.segmented) }
                     if !gif {
@@ -64,7 +65,12 @@ struct ExportView: View {
         .background(Theme.back.ignoresSafeArea())
         .tint(Theme.accent)
         .interactiveDismissDisabled(progress != nil)
+        .onAppear { if let full = project.photoSide { settings.shortSide = full } }
         .task { cover = try? await Exporter.still(project, folder: folder, at: at, short: 360) }
+        .onDisappear {
+            // Whatever it was shared with gets a minute to take its copy.
+            if let result { Task { try? await Task.sleep(for: .seconds(60)); try? FileManager.default.removeItem(at: result) } }
+        }
     }
 
     private func row<V: View>(_ t: String, @ViewBuilder _ v: () -> V) -> some View {
@@ -76,20 +82,21 @@ struct ExportView: View {
 
     private func start() {
         error = nil
+        again = false
         progress = 0
         let e = Exporter()
         exporter = e
         UIApplication.shared.isIdleTimerDisabled = true
         job = Task {
             do {
-                let report: @Sendable (Double) -> Void = { p in Task { @MainActor in if progress != nil { progress = p } } }
+                let report: @Sendable (Double) -> Void = { p in Task { @MainActor in if let old = progress { if p == 0, old > 0.01 { again = true }; progress = p } } }
                 if project.isPhoto {
                     let cg = try await Exporter.still(project, folder: folder, at: 0, short: Double(settings.shortSide))
                     let url = URL.temporaryDirectory.appendingPathComponent("photo-\(UUID().uuidString.prefix(8)).\(jpeg ? "jpg" : "png")")
                     try MediaKit.write(cg, to: url, type: jpeg ? .jpeg : .png)
                     result = url
                 } else if gif { result = try await e.gif(project, folder: folder, progress: report) } else { result = try await e.video(project, folder: folder, settings: settings, progress: report) }
-            } catch is CancellationError {} catch { self.error = error.localizedDescription }
+            } catch is CancellationError {} catch { self.error = EngineError.plain(error) }
             progress = nil
             UIApplication.shared.isIdleTimerDisabled = false
         }

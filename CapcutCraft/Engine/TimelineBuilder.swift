@@ -4,6 +4,13 @@ import Foundation
 nonisolated struct EngineError: LocalizedError {
     var errorDescription: String?
     init(_ text: String) { errorDescription = text }
+
+    /// What to tell the person about any error.
+    static func plain(_ e: Error) -> String {
+        let n = e as NSError
+        guard n.domain == AVFoundationErrorDomain, n.code == AVError.Code.operationInterrupted.rawValue else { return e.localizedDescription }
+        return "That stopped because the app left the screen. Please try again."
+    }
 }
 
 nonisolated func cm(_ seconds: Double) -> CMTime { CMTime(value: Int64((seconds * 60000).rounded()), timescale: 60000) }
@@ -103,7 +110,7 @@ nonisolated enum TimelineBuilder {
         }
     }
 
-    static func build(_ project: Project, folder: URL) async throws -> BuiltTimeline {
+    @concurrent static func build(_ project: Project, folder: URL) async throws -> BuiltTimeline {
         let comp = AVMutableComposition(), total = max(project.duration, 0.1)
         // A blank track keeps the compositor running where only stills or text are on screen.
         let blank = AVURLAsset(url: try await MediaKit.blankVideo())

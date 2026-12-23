@@ -154,7 +154,7 @@ nonisolated enum Effects {
         case "Sketch":
             let s = i.apply("CIPhotoEffectMono").bounded("CILineOverlay", ["inputThreshold": 0.12, "inputContrast": 40])
             return i.mixed(with: s.composited(over: RGBA.white.image(e)), k)
-        default: return i
+        default: return EffectTemplates.apply(name, to: i, time: t, amount: k)
         }
     }
 }

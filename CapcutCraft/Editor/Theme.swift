@@ -36,6 +36,7 @@ struct SliderRow: View {
                 .onTapGesture(count: 2) { if let reset { set(reset) } }
         }
         .frame(minHeight: 36)
+        .probe("row slider \(title)")
     }
 }
 
@@ -61,9 +62,11 @@ struct ChipRow: View {
     var pick: (String) -> Void
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) { ForEach(items, id: \.self) { n in Chip(title: n, on: n == selected) { pick(n) } } }
+            LazyHStack(spacing: 8) { ForEach(items, id: \.self) { n in Chip(title: n, on: n == selected) { pick(n) } } }
         }
+        .frame(height: 36)
         .scrollClipDisabled()
+        .probe("row chips \(items.first ?? "")")
     }
 }
 
@@ -95,6 +98,7 @@ struct ColorRow: View {
                 }
             }
         }
+        .probe("row colour \(title)")
     }
 }
 
@@ -114,5 +118,44 @@ struct Flow: Layout {
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize { place(proposal.width ?? 320, subviews).0 }
     func placeSubviews(in b: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         for (v, p) in zip(subviews, place(b.width, subviews).1) { v.place(at: CGPoint(x: b.minX + p.x, y: b.minY + p.y), proposal: .unspecified) }
+    }
+}
+
+/// Keeps whatever its content reads from refreshing the views around it.
+struct Isolate<V: View>: View {
+    @ViewBuilder let content: () -> V
+    var body: some View { content() }
+}
+
+/// Calls back on every screen refresh until told to stop.
+final class Ticker: NSObject {
+    private var link: CADisplayLink?, act: ((Double) -> Bool)?, last = 0.0
+
+    /// `act` gets the seconds since the previous refresh and returns false to stop.
+    func start(rate: Float = 120, _ act: @escaping (Double) -> Bool) {
+        stop()
+        self.act = act
+        let l = CADisplayLink(target: self, selector: #selector(tick))
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, rate), maximum: rate, preferred: rate)
+        l.add(to: .main, forMode: .common)
+        link = l
+    }
+    func stop() { link?.invalidate(); link = nil; act = nil; last = 0 }
+
+    @objc private func tick(_ l: CADisplayLink) {
+        let dt = last == 0 ? l.targetTimestamp - l.timestamp : l.timestamp - last
+        last = l.timestamp
+        if act?(dt) != true { stop() }
+    }
+}
+
+extension View {
+    /// Reports a view's frame to the layout check. Does nothing in release builds.
+    @ViewBuilder func probe(_ name: String) -> some View {
+        #if DEBUG
+        onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { SelfTest.frames[name] = $0 }
+        #else
+        self
+        #endif
     }
 }

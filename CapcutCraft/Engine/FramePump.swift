@@ -4,9 +4,9 @@ import CoreImage
 /// Backup preview for systems where AVPlayer refuses video compositions (the iOS 27.0 simulator rejects
 /// even the stock compositor). The player keeps the sound and the clock; frames are rendered here.
 nonisolated enum FramePump {
-    static func still(_ b: BuiltTimeline, _ project: Project, at t: Double) async -> CGImage? {
+    @concurrent static func still(_ b: BuiltTimeline, _ project: Project, at t: Double) async -> CGImage? {
         let g = AVAssetImageGenerator(asset: b.composition)
-        g.videoComposition = b.videoComposition(project, size: project.size(short: project.isPhoto ? 1080 : 720), fps: 30)
+        g.videoComposition = b.videoComposition(project, size: project.size(short: project.isPhoto ? 1080 : 720, long: 2560), fps: 30)
         g.requestedTimeToleranceBefore = .zero
         g.requestedTimeToleranceAfter = .zero
         return try? await g.image(at: cm(t)).image

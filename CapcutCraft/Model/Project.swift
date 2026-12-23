@@ -32,6 +32,8 @@ nonisolated struct MediaRef: Codable, Hashable, Sendable {
     var hasAudio = false
 
     var aspect: Double { height > 0 ? width / height : 1 }
+    /// Longest side a photo is decoded at: about 17 megapixels whatever its shape.
+    static func mostPixels(_ w: Double, _ h: Double) -> Double { min((16_800_000 * max(w / max(h, 1), h / max(w, 1))).squareRoot(), 16000) }
     var preferredTransform: CGAffineTransform {
         guard orientation.count == 6 else { return .identity }
         return CGAffineTransform(a: orientation[0], b: orientation[1], c: orientation[2],
@@ -286,6 +288,8 @@ nonisolated struct Clip: Codable, Hashable, Sendable, Identifiable, Placeable {
     var blend: BlendMode = .normal
     var chroma: ChromaKey?
     var cutout = false
+    /// Cut out the main object, for footage that shows nobody. Optional so older projects still open.
+    var cutoutObject: Bool?
     var keyframes: [Keyframe] = []
     var animIn: AnimationRef?, animOut: AnimationRef?, animLoop: AnimationRef?
     /// Transition into the next main-track clip.
@@ -366,6 +370,15 @@ nonisolated struct TextStyle: Codable, Hashable, Sendable {
     var curve = 0.0
     /// Colour of the word being spoken in captions.
     var highlight: RGBA?
+    /// Second colour for a top-to-bottom gradient. Optional so older projects still open.
+    var gradient: RGBA?
+    /// Drawn behind the text in the background colour. Nil is a plain rounded box.
+    var backdrop: Backdrop?
+}
+
+nonisolated enum Backdrop: String, Codable, CaseIterable, Sendable {
+    case box, pill, circle, burst, ribbon, bubble, ticket, slant, brush, outline, ring, underline, bar, corners
+    var title: String { rawValue.capitalized }
 }
 
 nonisolated struct CaptionWord: Codable, Hashable, Sendable {
@@ -387,6 +400,8 @@ nonisolated struct TextItem: Codable, Hashable, Sendable, Identifiable, Placeabl
     var isCaption = false
     var isSticker = false
     var words: [CaptionWord] = []
+    /// Items added by one text template move and scale together.
+    var group: UUID?
     var end: Double { start + duration }
 }
 
@@ -473,14 +488,51 @@ nonisolated struct Project: Codable, Hashable, Sendable, Identifiable {
     var aspect: Double {
         if let v = ratio.value { return v }
         guard let c = clips.first ?? overlays.first else { return 9.0 / 16 }
-        return min(max(c.media.aspect * c.crop[2] / max(c.crop[3], 0.01), 0.3), 3.5)
+        // Panoramas and long screenshots keep their shape. Video stops earlier, where encoders do.
+        let limit = isPhoto ? 12.0 : 5
+        return min(max(c.media.aspect * c.crop[2] / max(c.crop[3], 0.01), 1 / limit), limit)
     }
 
     /// Canvas size with the shorter side equal to `short`, rounded to even pixels.
-    func size(short: Double) -> CGSize {
+    /// Long shapes are held to `long` instead, so they fit the video encoder and memory.
+    func size(short: Double, long: Double? = nil) -> CGSize {
         func even(_ v: Double) -> Double { max(2, (v / 2).rounded() * 2) }
-        return aspect >= 1 ? CGSize(width: even(short * aspect), height: even(short))
-                           : CGSize(width: even(short), height: even(short / aspect))
+        let a = aspect, s = min(short, (long ?? (isPhoto ? 16000 : 4096)) * min(a, 1 / a))
+        return a >= 1 ? CGSize(width: even(s * a), height: even(s)) : CGSize(width: even(s), height: even(s / a))
+    }
+
+    /// Shorter side of the photo being edited, at the most detail the app keeps.
+    var photoSide: Int? {
+        guard isPhoto, let c = clips.first, c.isImage else { return nil }
+        let k = min(1, MediaRef.mostPixels(c.media.width, c.media.height) / max(c.media.width, c.media.height, 1))
+        return Int((min(c.media.width * c.crop[2], c.media.height * c.crop[3]) * k / 2).rounded(.down)) * 2
+    }
+
+    /// The project as the timeline draws it: timing, order and names, without positions, colours or styles.
+    /// Changing those leaves this equal, so the timeline isn't redrawn for them.
+    var outline: Project {
+        func bare(_ c: Clip) -> Clip {
+            var n = Clip(id: c.id, media: c.media, sourceStart: c.sourceStart, sourceDuration: c.sourceDuration, speed: c.speed, speedCurve: c.speedCurve, start: c.start, lane: c.lane)
+            n.volume = c.volume == 0 ? 0 : 1
+            n.look = c.look.map { _ in "" }
+            n.forward = c.forward
+            n.transition = c.transition
+            n.keyframes = c.keyframes.map { Keyframe(id: $0.id, t: $0.t, value: Transform2D()) }
+            return n
+        }
+        var p = self
+        p.modified = .distantPast
+        p.background = CanvasBackground()
+        p.clips = clips.map(bare)
+        p.overlays = overlays.map(bare)
+        p.texts = texts.map {
+            var t = TextItem(id: $0.id, text: $0.text, start: $0.start, duration: $0.duration, lane: $0.lane)
+            t.isCaption = $0.isCaption
+            t.isSticker = $0.isSticker
+            return t
+        }
+        p.effects = effects.map { EffectItem(id: $0.id, kind: $0.kind, name: $0.name, start: $0.start, duration: $0.duration, lane: $0.lane) }
+        return p
     }
 
     var placed: [PlacedClip] {

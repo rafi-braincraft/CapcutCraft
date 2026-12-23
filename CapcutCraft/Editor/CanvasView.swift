@@ -34,6 +34,7 @@ struct CanvasView: View {
                 if !model.playing, let item = model.placeable, visible { outline(item, size) }
             }
             .frame(width: size.width, height: size.height)
+            .probe("picture")
             .contentShape(.rect)
             .gesture(drag(size))
             .simultaneousGesture(MagnifyGesture()

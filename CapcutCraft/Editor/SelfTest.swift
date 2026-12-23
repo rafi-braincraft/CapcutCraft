@@ -1,6 +1,7 @@
 #if DEBUG
 import AVFoundation
 import CoreImage
+import os
 import Speech
 import UIKit
 
@@ -9,30 +10,58 @@ import UIKit
 @MainActor enum SelfTest {
     private static var log: [String] = []
     private static let out = URL.documentsDirectory.appendingPathComponent("selftest.txt")
-    private static func say(_ s: String) { log.append(s); try? log.joined(separator: "\n").write(to: out, atomically: true, encoding: .utf8) }
-    private static func check(_ name: String, _ ok: Bool, _ detail: String = "") { say("\(ok ? "PASS" : "FAIL")  \(name)\(detail.isEmpty ? "" : "  [\(detail)]")") }
+    static func say(_ s: String) { log.append(s); try? log.joined(separator: "\n").write(to: out, atomically: true, encoding: .utf8) }
+    static func check(_ name: String, _ ok: Bool, _ detail: String = "") { say("\(ok ? "PASS" : "FAIL")  \(name)\(detail.isEmpty ? "" : "  [\(detail)]")") }
 
-    static func runIfAsked(_ store: ProjectStore, open: (Project) -> Void) async {
-        let args = ProcessInfo.processInfo.arguments
+    static func runIfAsked(_ store: ProjectStore, open: @escaping (Project?) -> Void, tab: @escaping (Int) -> Void) async {
+        let start = sinceLaunch(), args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-media"), i + 1 < args.count else { return }
         // A bare name means a folder in Documents, which is how clips reach a real device.
         let media = args[i + 1].hasPrefix("/") ? URL(fileURLWithPath: args[i + 1]) : URL.documentsDirectory.appendingPathComponent(args[i + 1])
+        if let i = args.firstIndex(of: "-tidy") { return tidy(store, media, Set(args[i + 1].split(separator: ",").map(String.init))) }
         if args.contains("-demo") { do { open(try await demo(store, media, photo: args.contains("-photo"))) } catch { say("demo failed: \(error)") } }
         guard args.contains("-selftest") else { return }
+        // A phone that locks its screen suspends the app halfway.
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer { UIApplication.shared.isIdleTimerDisabled = false }
         log = []
         let began = Date()
-        // `-only name` runs one group by itself, for timing.
+        // `-only name,name` runs just those groups.
         let only = args.firstIndex(of: "-only").map { args[$0 + 1] }
-        @Sendable @MainActor func go(_ n: String, _ f: @escaping @MainActor @Sendable () async throws -> Void) async { if only == nil || only == n { await group(n, f) } }
+        @Sendable @MainActor func go(_ n: String, _ f: @escaping @MainActor @Sendable () async throws -> Void) async { if only == nil || only!.split(separator: ",").contains(Substring(n)) { await group(n, f) } }
         async let a: Void = go("render") { try await render(media) }
         async let c: Void = go("audio") { try await audio(media) }
         async let d: Void = go("editor") { try await editor(store, media) }
+        async let h: Void = go("fx") { try await effectTemplates(media) }
+        async let k: Void = go("designs") { try await designs() }
+        async let j: Void = go("units") { try await units(store, media) }
         async let e: Void = go("styles") { try await styles(media) }
-        _ = await (a, c, d, e)
+        _ = await (a, c, d, e, h, k, j)
         await go("preview") { try await preview(store, media) }
         await go("export") { try await export(media) }
         await go("captions") { try await captions(media) }
+        await go("features") { try await features(media) }
+        await go("formats") { try await formats(media) }
+        await go("long") { try await long(store, media) }
+        await go("speed") { try await speed(media) }
+        await go("start") { try await playStart(store, media) }
+        await go("record") { try await record(store, media) }
+        await go("layout") { try await layout(store, media, open: open) }
+        await go("panels") { try await panels(store, media, open: open) }
+        if only?.contains("away") == true { await go("away") { try await away(store, media, open: open) } }
+        if only?.contains("smooth") == true { say(String(format: "INFO  first screen %.2fs after launch", start)); await go("smooth") { try await smooth(store, media, open: open, tab: tab) } }
         say(String(format: "DONE in %.1fs, %d failed", Date().timeIntervalSince(began), log.filter { $0.hasPrefix("FAIL") }.count))
+    }
+
+    /// Removes what test runs left behind: the media folder, contact sheets, "Self test" projects and the project folders named in `ids`.
+    private static func tidy(_ store: ProjectStore, _ media: URL, _ ids: Set<String>) {
+        let files = FileManager.default, docs = URL.documentsDirectory
+        for p in store.projects where p.name.hasPrefix("Self test") || ids.contains(p.id.uuidString) { store.delete(p) }
+        for id in ids where UUID(uuidString: id) != nil { try? files.removeItem(at: ProjectStore.root.appendingPathComponent(id)) }
+        if media.deletingLastPathComponent().standardizedFileURL == docs.standardizedFileURL { try? files.removeItem(at: media) }
+        for f in (try? files.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "jpg" || f.lastPathComponent == "selftest.txt" { try? files.removeItem(at: f) }
+        for f in (try? files.contentsOfDirectory(at: .temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] where f.lastPathComponent.hasPrefix("st-") { try? files.removeItem(at: f) }
+        store.reload()
     }
 
     private static func group(_ name: String, _ f: () async throws -> Void) async {
@@ -46,7 +75,7 @@ import UIKit
         try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }
-    private static func clip(_ m: MediaRef) -> Clip { Clip(media: m, sourceDuration: m.kind == .image ? 3 : m.duration) }
+    static func clip(_ m: MediaRef) -> Clip { Clip(media: m, sourceDuration: m.kind == .image ? 3 : m.duration) }
 
     /// Colour at a fractional position, top-left origin.
     static func pixel(_ i: CGImage, _ x: Double, _ y: Double) -> (Int, Int, Int) {
@@ -69,24 +98,46 @@ import UIKit
         guard b > a else { return 0 }
         return sqrt(s[a..<b].reduce(0.0) { $0 + Double($1) * Double($1) } / Double(b - a))
     }
-    private static func pixels(_ i: CGImage) -> [UInt8] {
-        let n = 240
+    private nonisolated static func pixels(_ i: CGImage, _ n: Int = 240) -> [UInt8] {
         var px = [UInt8](repeating: 0, count: n * n * 4)
         let c = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         c.draw(i, in: CGRect(x: 0, y: 0, width: n, height: n))
         return px
     }
     /// Mean absolute difference per channel, 0...255.
-    private static func diff(_ a: CGImage, _ b: CGImage) -> Double {
+    private nonisolated static func diff(_ a: CGImage, _ b: CGImage) -> Double {
         let p = pixels(a), q = pixels(b)
         var t = 0
         p.withUnsafeBufferPointer { x in q.withUnsafeBufferPointer { y in for i in 0..<x.count { t += abs(Int(x[i]) - Int(y[i])) } } }
         return Double(t) / Double(p.count)
     }
+    /// Share of pixels that visibly changed. Fairer than the mean for thin frames and scattered particles.
+    private nonisolated static func changed(_ a: CGImage, _ b: CGImage) -> Double {
+        let p = pixels(a), q = pixels(b)
+        var n = 0
+        p.withUnsafeBufferPointer { x in q.withUnsafeBufferPointer { y in
+            for i in stride(from: 0, to: x.count, by: 4) where max(abs(Int(x[i]) - Int(y[i])), abs(Int(x[i + 1]) - Int(y[i + 1])), abs(Int(x[i + 2]) - Int(y[i + 2]))) > 20 { n += 1 }
+        } }
+        return Double(n * 4) / Double(p.count)
+    }
+    /// Runs `work` over `items` on several cores and keeps the order.
+    private nonisolated static func spread<T: Sendable, R: Sendable>(_ items: [T], _ work: @escaping @Sendable (T) -> R) async -> [R] {
+        let size = max(1, (items.count + 5) / 6)
+        return await withTaskGroup(of: (Int, [R]).self) { g in
+            for from in stride(from: 0, to: items.count, by: size) {
+                let part = Array(items[from..<min(from + size, items.count)])
+                g.addTask { (from, part.map(work)) }
+            }
+            var out: [(Int, [R])] = []
+            for await r in g { out.append(r) }
+            return out.sorted { $0.0 < $1.0 }.flatMap(\.1)
+        }
+    }
     private static func sheet(_ name: String, _ tiles: [(String, CGImage)]) {
         let cols = 8, w = 150.0, rows = (tiles.count + cols - 1) / cols
         let r = UIGraphicsImageRenderer(size: CGSize(width: Double(cols) * w, height: Double(rows) * (w + 16)), format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
-        let d = r.jpegData(withCompressionQuality: 0.85) { _ in
+        let d = r.jpegData(withCompressionQuality: 0.85) { c in
+            UIColor.black.setFill(); c.fill(r.format.bounds)
             for (n, t) in tiles.enumerated() {
                 let x = Double(n % cols) * w, y = Double(n / cols) * (w + 16)
                 UIImage(cgImage: t.1).draw(in: CGRect(x: x, y: y, width: w - 2, height: w - 2))
@@ -141,9 +192,10 @@ import UIKit
         let ref = try await shot(q), base = CIImage(cgImage: ref)
         func made(_ c: CIImage) -> CGImage { SceneRenderer.context.createCGImage(c, from: base.extent)! }
         var dead: [String] = [], tiles: [(String, CGImage)] = []
-        for n in Effects.groups.flatMap(\.1) {
+        for n in Effects.groups.flatMap(\.1) + Overlays.particles + Overlays.frames + Overlays.washes {
             let v = [0.12, 0.37, 0.8].map { made(Effects.apply(n, to: base, time: $0, amount: 0.8)) }
-            if v.allSatisfy({ diff($0, ref) < 0.5 }) { dead.append(n) }
+            // Thin lines change few pixels a lot, a soft blur changes many a little; either counts.
+            if v.allSatisfy({ changed($0, ref) < 0.002 && diff($0, ref) < 0.5 }) { dead.append(n) }
             tiles.append((n, v[1]))
         }
         let flat = tiles.filter { t in let p = pixels(t.1); return stride(from: 0, to: p.count, by: 4).allSatisfy { abs(Int(p[$0]) - Int(p[0])) < 4 } }.map(\.0)
@@ -278,7 +330,8 @@ import UIKit
         func idle() async throws { for _ in 0..<600 where e.busy != nil { try await Task.sleep(for: .milliseconds(50)) }; if let x = e.alert { check("editor alert", false, x); e.alert = nil } }
         for _ in 0..<100 where e.player.currentItem?.status != .readyToPlay { try await Task.sleep(for: .milliseconds(50)) }
         check("preview ready", e.player.currentItem?.status == .readyToPlay, "\(e.player.currentItem?.error?.localizedDescription ?? "")")
-        e.play(); try await Task.sleep(for: .milliseconds(1200)); e.pause()
+        // Other checks keep the device busy meanwhile. `playStart` times this on its own.
+        e.play(); for _ in 0..<80 where e.playhead <= 0.4 { try await Task.sleep(for: .milliseconds(50)) }; e.pause()
         check("plays", e.playhead > 0.4, String(format: "%.2f", e.playhead))
         e.scrub(to: 1); e.selection = .clip(p.clips[0].id); e.split()
         check("split keeps length", e.project.clips.count == 3 && abs(e.duration - p.duration) < 0.01, "\(e.project.clips.count) \(e.duration)")
@@ -310,6 +363,15 @@ import UIKit
         try await Task.sleep(for: .seconds(1.5)); e.close(); store.reload()
         let saved = store.projects.first { $0.id == p.id }
         check("saved and reloaded", saved?.clips == want.clips && saved?.texts == want.texts && saved?.audios == want.audios)
+        // Closed from the app switcher: the project is saved, but its cover is missing or out of date.
+        if let s = saved {
+            for _ in 0..<80 where ProjectStore.coverIsOld(s.id) { try await Task.sleep(for: .milliseconds(50)) }
+            try FileManager.default.removeItem(at: ProjectStore.cover(s.id)); await ProjectStore.freshenCover(s)
+            check("a missing cover is made", !ProjectStore.coverIsOld(s.id))
+            try await Task.sleep(for: .milliseconds(30)); try store.save(s)
+            let old = ProjectStore.coverIsOld(s.id); await ProjectStore.freshenCover(s)
+            check("an old cover is replaced", old && !ProjectStore.coverIsOld(s.id))
+        }
         if let s = saved { try store.duplicate(s); check("duplicate project", store.projects.filter { $0.name.hasPrefix("Self test") }.count == 2) }
         for x in store.projects where x.name.hasPrefix("Self test") { store.delete(x) }
         check("delete project", !FileManager.default.fileExists(atPath: f.path))
@@ -347,11 +409,516 @@ import UIKit
         defer { try? FileManager.default.removeItem(at: f) }
         var media: [MediaRef] = []
         for n in ["a.mp4", "b.mp4", "photo.jpg"] { media.append(try await MediaKit.add(m.appendingPathComponent(n), to: f)) }
-        for s in EditStyle.all {
-            var p = Project(); p.id = id
-            try await s.apply(to: media, title: "Hello", in: &p)
-            let i = try await Exporter.still(p, folder: f, at: p.duration / 3, short: 240)
-            check("style \(s.name)", p.duration > 1 && !p.clips.isEmpty && i.width > 0 && p.mediaFiles.allSatisfy { FileManager.default.fileExists(atPath: f.appendingPathComponent($0).path) }, String(format: "%d clips, %.1fs, %d sounds", p.clips.count, p.duration, p.audios.count))
+        // Music has its own check; making over a hundred soundtracks here would take minutes.
+        let all = EditStyle.all.map { s in var s = s; if s.category != "Original" { s.music = nil }; return s }, files = media
+        let made = try await withThrowingTaskGroup(of: (Int, Project, CGImage).self) { g in
+            var next = 0, out: [(Int, Project, CGImage)] = []
+            func add() {
+                guard next < all.count else { return }
+                let n = next, s = all[n]
+                next += 1
+                g.addTask {
+                    var p = Project(); p.id = id
+                    try await s.apply(to: files, title: n % 2 == 0 ? "Hello" : "", in: &p)
+                    return (n, p, try await Exporter.still(p, folder: f, at: min(1.3, p.duration / 2), short: 240))
+                }
+            }
+            for _ in 0..<4 { add() }
+            for try await r in g { out.append(r); add() }
+            return out.sorted { $0.0 < $1.0 }
+        }
+        let bad = made.filter { _, p, i in p.duration <= 1 || p.clips.isEmpty || i.width == 0 || !p.mediaFiles.allSatisfy { FileManager.default.fileExists(atPath: f.appendingPathComponent($0).path) } }
+        check("all \(made.count) video templates build an edit", bad.isEmpty && made.count == all.count, bad.map { all[$0.0].name }.joined(separator: ", "))
+        let untitled = made.filter { n, p, _ in all[n].design != nil && p.texts.isEmpty || (n % 2 == 0 && !p.texts.contains { $0.text == "Hello" }) }
+        check("video templates carry their title", untitled.isEmpty, untitled.map { all[$0.0].name }.joined(separator: ", "))
+        let echo = all.filter { s in
+            guard let d = s.design.flatMap(TextTemplates.named) else { return false }
+            let t = d.items(in: Project(), at: 0, length: 3, main: s.words).map { $0.text.lowercased() }
+            return Set(t).count < t.count
+        }
+        check("titles don't repeat a line", echo.isEmpty, echo.map(\.name).joined(separator: ", "))
+        sheet("videos", made.filter { all[$0.0].category != "Original" }.map { (all[$0.0].name, $0.2) })
+    }
+
+    // MARK: Layout
+
+    /// Latest on-screen frames, reported by `probe`.
+    static var frames: [String: CGRect] = [:]
+    /// Effect and look thumbnails drawn so far.
+    static var tiles = 0
+    static weak var live: EditorModel?
+    private static var keyboard = CGRect.null
+
+    /// Opens the real editor for every shape in the media folder and measures it with each kind of panel up.
+    private static func layout(_ store: ProjectStore, _ m: URL, open: @escaping (Project?) -> Void) async throws {
+        // The picker route takes longer per file, so it covers the shapes that matter most.
+        let picker = ProcessInfo.processInfo.arguments.contains("-viapicker"), few = ["p1080x1920.jpg", "p600x2400.jpg", "p2400x600.jpg", "v1080x1920.mp4", "v1920x1080.mp4", "v1080x1080.mp4"]
+        let names = try FileManager.default.contentsOfDirectory(atPath: m.path).filter { $0.range(of: #"^[pv]\d+x\d+\.(jpg|mp4)$"#, options: .regularExpression) != nil && (!picker || few.contains($0)) }.sorted()
+        let watch = [(UIResponder.keyboardDidShowNotification, true), (UIResponder.keyboardDidHideNotification, false)].map { name, up in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { n in
+                let r = up ? n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect ?? .null : .null
+                MainActor.assumeIsolated { keyboard = r }
+            }
+        }
+        defer { watch.forEach(NotificationCenter.default.removeObserver) }
+        let states: [(String, (EditorModel) -> Void)] = [
+            ("tools", { $0.panel = nil }), ("effects", { $0.panel = .effects }), ("adjust", { $0.panel = .adjust }),
+            ("templates", { $0.addDesign(TextTemplates.named("Burst percent")!); $0.panel = .designs }), ("style", { $0.panel = .textStyle }),
+            ("typing", { $0.addText("Your text"); $0.panel = .text }),
+        ]
+        var bad: [String] = [], count = 0, typed = 0, sizes: [String] = [], waits: [Double] = [], began = Date()
+        func measure(_ n: String) async throws {
+            guard let e = live, let w = window() else { bad.append("\(n) didn't open"); return }
+            for (state, set) in states {
+                tiles = 0
+                set(e)
+                var last = frames, still = 0
+                for _ in 0..<40 where still < 4 { try await Task.sleep(for: .milliseconds(50)); still = frames == last && (state != "typing" || !keyboard.isNull) ? still + 1 : 0; last = frames }
+                // A simulator's first video of the day can take seconds; a phone shouldn't.
+                if state == "tools" { for _ in 0..<160 where !showing(e, w) { try await Task.sleep(for: .milliseconds(50)) }; waits.append(Date().timeIntervalSince(began)) }
+                if state == "effects" { for _ in 0..<60 where tiles < 5 { try await Task.sleep(for: .milliseconds(50)) }; if tiles < 5 { bad.append("\(n): only \(tiles) effect thumbnails") } }
+                if state == "typing", !keyboard.isNull { typed += 1 }
+                bad += (faults(w) + (showing(e, w) ? [] : ["canvas is blank"])).map { "\(n) \(state): \($0)" }
+                if state == "tools", let r = frames["picture"] { sizes.append("\(n) \(Int(r.width))x\(Int(r.height))") }
+                count += 1
+            }
+            e.panel = nil
+        }
+        for n in names {
+            var p = Project(); p.name = "Self test"; p.isPhoto = n.hasSuffix("jpg")
+            p.clips = [clip(try await MediaKit.add(m.appendingPathComponent(n), to: ProjectStore.folder(p.id)))]
+            frames = [:]; live = nil; began = Date()
+            open(p)
+            for _ in 0..<120 where live == nil || frames["picture"] == nil || frames["bottom"] == nil { try await Task.sleep(for: .milliseconds(50)) }
+            try await measure(n)
+            open(nil)
+            for _ in 0..<60 where live != nil { try await Task.sleep(for: .milliseconds(50)) }
+            if live != nil { bad.append("\(n): the editor stayed in memory after closing") }
+        }
+        for p in store.projects where p.name == "Self test" { store.delete(p) }
+        let w = window()
+        check("editor fits the screen in all \(count) states", bad.isEmpty && count == names.count * states.count, bad.isEmpty ? "\(names.count) files x \(states.count) states on \(w.map { "\(Int($0.bounds.width))x\(Int($0.bounds.height)), top \(Int($0.safeAreaInsets.top)), bottom \(Int($0.safeAreaInsets.bottom))" } ?? "")" : bad.joined(separator: " | "))
+        say(String(format: "INFO  picture and layout settled after %.2fs at the median, %.2fs at most", waits.sorted()[waits.count / 2], waits.max()!))
+        say("INFO  keyboard up in \(typed) of \(names.count); picture sizes: " + sizes.joined(separator: ", "))
+    }
+
+    /// Opens every panel in every situation it can appear in and makes sure no row covers another.
+    private static func panels(_ store: ProjectStore, _ m: URL, open: @escaping (Project?) -> Void) async throws {
+        var p = Project(); p.name = "Self test"; p.ratio = .r9x16
+        let f = ProjectStore.folder(p.id)
+        func add(_ n: String) async throws -> MediaRef { try await MediaKit.add(m.appendingPathComponent(n), to: f) }
+        var plain = clip(try await add("b.mp4")), edited = plain, over = clip(try await add("photo.jpg"))
+        let photo = clip(over.media), song = try await add("long.m4a")
+        plain.transition = TransitionRef(name: "Dissolve", duration: 0.4)
+        edited.id = UUID(); edited.speedCurve = SpeedCurve.presets[0]; edited.mask.shape = .circle; edited.chroma = ChromaKey(); edited.animIn = AnimationRef(name: "Fade")
+        edited.keyframes = [Keyframe(t: 0, value: Transform2D()), Keyframe(t: 1, value: Transform2D())]
+        p.clips = [plain, edited, photo]
+        over.id = UUID(); over.start = 0.5; over.transform.scale = 0.4; p.overlays = [over]
+        var title = TextItem(text: "Title", start: 0), sticker = TextItem(text: "😀", start: 0, lane: 1), spoken = TextItem(text: "two words", start: 0, lane: 2)
+        title.style.background = .black; title.style.gradient = .yellow; title.animLoop = AnimationRef(name: "Pulse")
+        sticker.isSticker = true; spoken.isCaption = true; spoken.words = [CaptionWord(text: "two", start: 0, end: 1), CaptionWord(text: "words", start: 1, end: 2)]
+        p.texts = [title, sticker, spoken]
+        p.audios = [AudioItem(media: song, start: 0, sourceDuration: min(song.duration, 8))]
+        p.effects = [EffectItem(name: "Bloom", start: 0), EffectItem(kind: .adjust, name: "Adjust", start: 0, lane: 1), EffectItem(kind: .look, name: Look.all[3].name, start: 0, lane: 2)]
+        live = nil; frames = [:]
+        open(p)
+        for _ in 0..<120 where live == nil || frames["bottom"] == nil { try await Task.sleep(for: .milliseconds(50)) }
+        guard let e = live, let w = window() else { return check("panels: the editor opened", false) }
+        let still: [Panel] = [.animate, .looks, .adjust, .chroma, .mask, .crop, .transform, .blend, .keyframes], moving = [.speed, .volume] + still
+        let runs: [(String, Selection?, [Panel])] = [
+            ("project", nil, [.canvas, .background, .effects, .looks, .adjust, .stickers, .designs, .captions, .transcript, .speech, .sounds, .transition(plain.id)]),
+            ("video", .clip(plain.id), moving), ("edited video", .clip(edited.id), moving), ("photo", .clip(photo.id), still), ("overlay", .overlay(over.id), still),
+            ("title", .text(title.id), [.text, .textStyle, .designs, .animate, .transform, .keyframes, .speech]), ("sticker", .text(sticker.id), [.text, .animate, .transform]),
+            ("caption", .text(spoken.id), [.text, .textStyle, .animate]), ("sound", .audio(p.audios[0].id), [.volume, .speed, .voice]),
+            ("effect", .effect(p.effects[0].id), [.effects]), ("adjustment", .effect(p.effects[1].id), [.adjust]), ("look", .effect(p.effects[2].id), [.looks]),
+        ]
+        var bad: [String] = [], count = 0, seen = 0
+        for (what, s, list) in runs {
+            for q in list {
+                e.panel = nil; e.selection = s
+                if let s { e.scrub(to: e.start(of: s.id) + 0.2) }
+                // The last panel reports its rows until it has slid away.
+                var quiet = 0
+                for _ in 0..<60 where quiet < 4 {
+                    frames = frames.filter { !$0.key.hasPrefix("row ") }
+                    try await Task.sleep(for: .milliseconds(70))
+                    quiet = frames.contains { $0.key.hasPrefix("row ") } ? 0 : quiet + 1
+                }
+                e.panel = q
+                var last = frames, same = 0
+                for _ in 0..<40 where same < 5 { try await Task.sleep(for: .milliseconds(50)); same = frames == last ? same + 1 : 0; last = frames }
+                let rows = frames.filter { $0.key.hasPrefix("row ") }.sorted { $0.value.minY < $1.value.minY }
+                for (n, a) in rows.enumerated() {
+                    if a.value.minX < -0.5 || a.value.maxX > w.bounds.width + 0.5 { bad.append("\(what) \(q): \(a.key) is wider than the screen") }
+                    for b in rows[(n + 1)...] {
+                        let x = a.value.intersection(b.value)
+                        if x.width > 8, x.height > 4 { bad.append("\(what) \(q): \(a.key) covers \(b.key)") }
+                    }
+                }
+                count += 1; seen += rows.count
+            }
+        }
+        open(nil)
+        for _ in 0..<60 where live != nil { try await Task.sleep(for: .milliseconds(50)) }
+        for x in store.projects where x.name == "Self test" { store.delete(x) }
+        try? FileManager.default.removeItem(at: f)
+        check("no row covers another in \(count) panels", bad.isEmpty && seen > 100, bad.isEmpty ? "\(seen) rows measured" : "\(bad.count) faults, first: " + bad.prefix(8).joined(separator: " | "))
+    }
+
+    private static func window() -> UIWindow? { UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first }
+
+    /// Whether a real frame is on screen, filling the picture's place.
+    static func showing(_ e: EditorModel, _ w: UIWindow) -> Bool {
+        if e.usesPump { return e.frame != nil }
+        func find(_ l: CALayer) -> AVPlayerLayer? { (l as? AVPlayerLayer) ?? l.sublayers?.lazy.compactMap(find).first }
+        guard let l = find(w.layer), let pic = frames["picture"] else { return false }
+        return l.isReadyForDisplay && abs(l.videoRect.width - pic.width) < 3 && abs(l.videoRect.height - pic.height) < 3
+    }
+
+    private static func faults(_ w: UIWindow) -> [String] {
+        let safe = w.bounds.inset(by: w.safeAreaInsets), low = keyboard.isNull ? safe.maxY : min(safe.maxY, keyboard.minY)
+        guard let top = frames["header"], let area = frames["canvas"], let pic = frames["picture"], let bottom = frames["bottom"] else { return ["parts missing"] }
+        var out: [String] = []
+        func want(_ ok: Bool, _ what: String) { if !ok { out.append(what) } }
+        want(top.minY >= safe.minY - 0.5, "header \(Int(safe.minY - top.minY)) pt into the status bar")
+        want(bottom.maxY <= low + 0.5, "bottom bar \(Int(bottom.maxY - low)) pt too low")
+        want(area.minY >= top.maxY - 0.5 && area.maxY <= bottom.minY + 0.5, "canvas overlaps a bar")
+        want(pic.minX >= 12 && pic.maxX <= w.bounds.width - 12, "picture reaches the side, handles cut off")
+        want(pic.minY >= area.minY - 0.5 && pic.maxY <= area.maxY + 0.5, "picture leaves the canvas")
+        want(min(pic.width, pic.height) >= 40, "picture only \(Int(pic.width))x\(Int(pic.height))")
+        want(pic.width >= area.width - 33 || pic.height >= area.height - 21, "picture smaller than it could be")
+        want(max(top.width, bottom.width) <= w.bounds.width + 0.5, "wider than the screen")
+        return out
+    }
+
+    // MARK: Features that need a closer look
+
+    private static func features(_ m: URL) async throws {
+        let f = try temp()
+        // Auto enhance: a murky picture should come out brighter with more contrast, a good one mostly left alone.
+        let good = SceneRenderer.still(try await MediaKit.add(m.appendingPathComponent("subject.jpg"), to: f).file, in: f)!
+        let murky = good.apply("CIColorControls", ["inputBrightness": -0.22, "inputContrast": 0.55])
+        func shown(_ i: CIImage) -> (CGImage, Double, Double) {
+            let cg = SceneRenderer.context.createCGImage(i, from: i.extent)!, p = pixels(cg)
+            let y = stride(from: 0, to: p.count, by: 4).map { Double(p[$0]) * 0.3 + Double(p[$0 + 1]) * 0.59 + Double(p[$0 + 2]) * 0.11 }, mean = y.reduce(0, +) / Double(y.count)
+            return (cg, mean, (y.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(y.count)).squareRoot())
+        }
+        func enhanced(_ i: CIImage) -> CIImage {
+            let s = AutoTone.measure(shown(i).0)
+            var a = Adjustments()
+            a[.exposure] = s.exposure; a[.contrast] = s.contrast; a[.temperature] = s.temperature; a[.vibrance] = s.vibrance; a[.shadows] = s.shadows
+            return ColorEngine.adjust(i, a, time: 0)
+        }
+        let before = shown(murky), after = shown(enhanced(murky)), g0 = shown(good), g1 = shown(enhanced(good))
+        check("auto enhance lifts a murky photo", after.1 > before.1 + 5 && after.2 > before.2 * 1.05, String(format: "brightness %.0f to %.0f, contrast %.0f to %.0f", before.1, after.1, before.2, after.2))
+        check("auto enhance is gentle on a good photo", abs(g1.1 - g0.1) < 30, String(format: "brightness %.0f to %.0f", g0.1, g1.1))
+        // Cutout on a still: subject stays, background goes.
+        var p = Project(); p.isPhoto = true; p.background.color = RGBA(r: 0, g: 1, b: 0)
+        p.clips = [clip(try await MediaKit.add(m.appendingPathComponent("subject.jpg"), to: f))]
+        p.clips[0].cutout = true
+        let t0 = Date(), cut = try await Exporter.still(p, folder: f, at: 0, short: 720), px = pixels(cut)
+        let gone = stride(from: 0, to: px.count, by: 4).filter { px[$0] < 40 && px[$0 + 1] > 215 && px[$0 + 2] < 40 }.count * 4
+        let share = Double(gone) / Double(px.count)
+        // The owl fills most of the frame: both top corners must go, eyes, beak and chest must stay.
+        func split(_ i: CGImage) -> Bool {
+            let kept = [(0.3, 0.42), (0.68, 0.42), (0.5, 0.7), (0.5, 0.9)].allSatisfy { x, y in
+                let a = pixel(i, x, y), b = pixel(g0.0, x, y)
+                return abs(a.0 - b.0) + abs(a.1 - b.1) + abs(a.2 - b.2) < 60
+            }
+            return kept && [(0.04, 0.04), (0.96, 0.04)].allSatisfy { x, y in isGreen(pixel(i, x, y)) }
+        }
+        check("cutout removes the background of a photo and keeps the subject", split(cut), String(format: "%.0f%% removed in %.1fs", share * 100, Date().timeIntervalSince(t0)))
+        // Grey should stay grey.
+        let wall = pixel(after.0, 0.04, 0.04)
+        check("auto enhance leaves a grey wall grey", abs(wall.0 - wall.2) < 8, "\(wall)")
+        // Video of an animal: nobody in it, so the object is kept instead of the clip going blank.
+        let film = try await MediaKit.add(m.appendingPathComponent("subject.mp4"), to: f)
+        var looks: [CGImage] = []
+        for k in [0.1, 0.5, 0.9] { looks.append(try await MediaKit.frame(film, at: film.duration * k, in: f)) }
+        let kind = await PersonCutout.find(in: looks), empty = try await PersonCutout.find(in: [MediaKit.frame(MediaKit.add(m.appendingPathComponent("a.mp4"), to: f), at: 0.5, in: f)])
+        check("cutout finds the object in a video, and nothing in plain colour", kind == true && empty == nil, "\(String(describing: kind)) \(String(describing: empty))")
+        var q = Project(); q.background.color = RGBA(r: 0, g: 1, b: 0); q.clips = [clip(film)]; q.clips[0].cutout = true; q.clips[0].cutoutObject = kind
+        var small = ExportSettings(); small.shortSide = 720
+        let t3 = Date(), out = try await Exporter().video(q, folder: f, settings: small) { _ in }, spent = Date().timeIntervalSince(t3)
+        var held: [CGImage] = []
+        for t in [0.2, 1.0, 1.8] { held.append(try await frame(out, t)) }
+        check("cutout holds through a video export", held.allSatisfy { isGreen(pixel($0, 0.04, 0.04)) && isGreen(pixel($0, 0.96, 0.04)) && !isGreen(pixel($0, 0.5, 0.6)) }, String(format: "%.1fs of 720p in %.1fs", film.duration, spent))
+        sheet("cutout", [("before", g0.0), ("cutout", cut), ("murky", before.0), ("enhanced", after.0), ("video 0.2", held[0]), ("video 1.0", held[1]), ("video 1.8", held[2])])
+        // 4K export.
+        var k = Project(); k.ratio = .r16x9; k.clips = [clip(try await MediaKit.add(m.appendingPathComponent("a.mp4"), to: f))]
+        k.effects = [EffectItem(name: "Golden dust", start: 0, duration: 4)]; k.texts = TextTemplates.named("Weekend slab")!.items(in: k, at: 0, length: 3)
+        var s = ExportSettings(); s.shortSide = 2160
+        let t1 = Date(), url = try await Exporter().video(k, folder: f, settings: s) { _ in }, took = Date().timeIntervalSince(t1)
+        let v = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)[0], size = try await v.load(.naturalSize)
+        check("export 4K", size == CGSize(width: 3840, height: 2160), String(format: "4s of video in %.1fs, %@", took, "\(size)"))
+        // Photos leave at full size, and a panorama keeps its shape and detail.
+        for n in ["photo.jpg", "pano.jpg", "long.jpg"] {
+            let r = try await MediaKit.add(m.appendingPathComponent(n), to: f)
+            var ph = Project(); ph.isPhoto = true; ph.clips = [clip(r)]
+            let t = Date(), i = try await Exporter.still(ph, folder: f, at: 0, short: Double(ph.photoSide!))
+            check("\(n) exports whole", abs(Double(i.width) - r.width) < 3 && abs(Double(i.height) - r.height) < 3 && !isBlack(pixel(i, 0.002, 0.5)) && !isBlack(pixel(i, 0.5, 0.002)), "\(Int(r.width))x\(Int(r.height)) out as \(i.width)x\(i.height)" + String(format: " in %.1fs", Date().timeIntervalSince(t)))
+        }
+        // The template you see is the template you get.
+        let e = try await frame(url, 1.5), live = try await Exporter.still(k, folder: f, at: 1.5, short: 2160)
+        check("exported frame matches the editor", diff(e, live) < 6, String(format: "mean difference %.1f of 255", diff(e, live)))
+    }
+
+    /// Every canvas shape with both codecs, small and 4K, and every frame rate.
+    private static func formats(_ m: URL) async throws {
+        let f = try temp(), a = try await MediaKit.add(m.appendingPathComponent("a.mp4"), to: f), wide = try await MediaKit.add(m.appendingPathComponent("v2400x600.mp4"), to: f)
+        var bad: [String] = [], count = 0
+        func export(_ p: Project, _ s: ExportSettings, _ name: String) async {
+            count += 1
+            do {
+                let url = try await Exporter().video(p, folder: f, settings: s) { _ in }, v = try await AVURLAsset(url: url).loadTracks(withMediaType: .video)[0]
+                let (size, fps, long) = try await v.load(.naturalSize, .nominalFrameRate, .timeRange)
+                try? FileManager.default.removeItem(at: url)
+                if size != p.size(short: Double(s.shortSide)) || abs(Double(fps) - Double(s.fps)) > 1 || abs(long.duration.seconds - p.duration) > 0.1 { bad.append("\(name): \(size) at \(fps)") }
+            } catch { bad.append("\(name): \(error.localizedDescription)") }
+        }
+        for r in CanvasRatio.allCases {
+            var p = Project(); p.ratio = r; p.clips = [clip(r == .original ? wide : a)]; p.clips[0].sourceDuration = 0.4
+            for side in [480, 2160] { for hevc in [true, false] { var s = ExportSettings(); s.shortSide = side; s.hevc = hevc; await export(p, s, "\(r.rawValue) \(side) \(hevc ? "HEVC" : "H.264")") } }
+        }
+        var p = Project(); p.clips = [clip(a)]; p.clips[0].sourceDuration = 1
+        for rate in ExportSettings.rates { for side in [720, 1080, 1440] { var s = ExportSettings(); s.fps = rate; s.shortSide = side; await export(p, s, "\(rate) fps \(side)") } }
+        check("all \(count) export settings work", bad.isEmpty, bad.joined(separator: " | "))
+    }
+
+    /// Two minutes, 80 clips, 40 titles, 10 effects.
+    private static func long(_ store: ProjectStore, _ m: URL) async throws {
+        var p = Project(); p.name = "Self test"; p.ratio = .r9x16
+        let f = ProjectStore.folder(p.id)
+        defer { try? FileManager.default.removeItem(at: f) }
+        var media: [MediaRef] = []
+        for n in ["a.mp4", "b.mp4", "photo.jpg"] { media.append(try await MediaKit.add(m.appendingPathComponent(n), to: f)) }
+        for n in 0..<80 { var c = clip(media[n % 3]); c.sourceDuration = 1.75; if n % 3 == 1 { c.transition = TransitionRef(name: "Dissolve", duration: 0.4) }; p.clips.append(c) }
+        for n in 0..<40 { p.texts.append(TextItem(text: "Title \(n)", start: Double(n) * 3, duration: 2)) }
+        for n in 0..<10 { p.effects.append(EffectItem(name: EffectTemplates.all[n * 20].name, start: Double(n) * 12, duration: 4)) }
+        let t0 = Date(), e = EditorModel(project: p, store: store)
+        for _ in 0..<200 where e.player.currentItem?.status != .readyToPlay && !e.usesPump { try await Task.sleep(for: .milliseconds(20)) }
+        let ready = Date().timeIntervalSince(t0), t1 = Date()
+        for n in 0..<20 { e.change("drag") { $0.texts[0].transform.x = Double(n) / 100 } }
+        let edit = Date().timeIntervalSince(t1) / 20
+        check("long project opens and edits quickly", ready < 3 && edit < 0.033, String(format: "%.0fs, 80 clips: ready in %.2fs, %.1f ms an edit", p.duration, ready, edit * 1000))
+        e.close()
+        var s = ExportSettings(); s.shortSide = 480
+        let t2 = Date(), url = try await Exporter().video(p, folder: f, settings: s) { _ in }, d = try await AVURLAsset(url: url).load(.duration).seconds
+        check("long project exports whole", abs(d - p.duration) < 0.2, String(format: "%.1f of %.1fs at 480p in %.1fs", d, p.duration, Date().timeIntervalSince(t2)))
+    }
+
+    /// Exports while a script puts another app in front. The file must still come out whole, with no blank frames.
+    private static func away(_ store: ProjectStore, _ m: URL, open: @escaping (Project?) -> Void) async throws {
+        let f = try temp(), v = try await MediaKit.add(m.appendingPathComponent("v1080x1920.mp4"), to: f)
+        var p = Project(); p.ratio = .r9x16
+        while p.duration < 60 { p.clips.append(clip(v)) }
+        p.effects = [EffectItem(name: "Bad tracking", start: 0, duration: 60)]
+        let watch = [(UIApplication.didEnterBackgroundNotification, "left the screen"), (UIApplication.didBecomeActiveNotification, "came back")].map { n, what in
+            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { _ in MainActor.assumeIsolated { say("INFO  \(what)") } }
+        }
+        defer { watch.forEach(NotificationCenter.default.removeObserver) }
+        // The editor is playing at the same time, and should be paused but fine afterwards.
+        var q = Project(); q.name = "Self test"
+        q.clips = [clip(try await MediaKit.add(m.appendingPathComponent("b.mp4"), to: ProjectStore.folder(q.id)))]
+        q.clips = (0..<10).map { _ in var c = q.clips[0]; c.id = UUID(); return c }
+        live = nil; frames = [:]
+        open(q)
+        for _ in 0..<100 where live == nil || !(window().map { showing(live!, $0) } ?? false) { try await Task.sleep(for: .milliseconds(50)) }
+        live?.play()
+        let e = Exporter(), done = OSAllocatedUnfairLock<Result<URL, Error>?>(initialState: nil), at = OSAllocatedUnfairLock(initialState: 0.0), backs = OSAllocatedUnfairLock(initialState: 0)
+        Task {
+            do { let u = try await e.video(p, folder: f, settings: ExportSettings()) { x in at.withLock { if x < $0 - 0.05 { backs.withLock { $0 += 1 } }; $0 = x } }; done.withLock { $0 = .success(u) } } catch { done.withLock { $0 = .failure(error) } }
+        }
+        say("INFO  export started")
+        var last = -1.0, stuck = 0
+        while done.withLock({ $0 }) == nil, stuck < 30 {
+            try await Task.sleep(for: .milliseconds(500))
+            let x = at.withLock { $0 }
+            stuck = x == last ? stuck + 1 : 0
+            last = x
+        }
+        guard let r = done.withLock({ $0 }) else {
+            e.cancel()
+            try await Task.sleep(for: .seconds(3))
+            check("export survives switching apps", false, String(format: "stopped for good at %.0f%%, and cancel %@", last * 100, done.withLock { $0 } == nil ? "doesn't work either" : "works"))
+            return
+        }
+        let url = try r.get(), length = try await AVURLAsset(url: url).load(.duration).seconds
+        // The clip repeats, so the same moment of each repeat has to look the same.
+        var worst = 0.0, at0 = 0.0
+        for n in 0..<Int(p.duration * 4) {
+            let t = Double(n) / 4, d = diff(try await frame(url, t), try await MediaKit.frame(v, at: t.truncatingRemainder(dividingBy: v.duration), in: f))
+            if d > worst { worst = d; at0 = t }
+        }
+        if let ed = live, let w = window() {
+            let paused = !ed.playing, from = ed.playhead
+            ed.play()
+            try await Task.sleep(for: .seconds(1.5))
+            check("playback stops when leaving and starts again after", paused && ed.playhead - from > 0.7 && showing(ed, w), String(format: "paused %@, then moved %.1f s", paused ? "yes" : "no", ed.playhead - from))
+        } else { check("editor is still open after coming back", false) }
+        open(nil)
+        for _ in 0..<60 where live != nil { try await Task.sleep(for: .milliseconds(50)) }
+        for x in store.projects where x.name == "Self test" { store.delete(x) }
+        try? FileManager.default.removeItem(at: ProjectStore.folder(q.id))
+        check("export survives switching apps", abs(length - p.duration) < 0.2 && worst < 60, String(format: "%.1f of %.1f s, started over %d times, furthest frame off by %.0f of 255 at %.2f s", length, p.duration, backs.withLock { $0 }, worst, at0))
+    }
+
+    /// Every effect template has to keep up with playback at full HD.
+    private static func speed(_ m: URL) async throws {
+        let f = try temp(), i = SceneRenderer.still(try await MediaKit.add(m.appendingPathComponent("p1080x1920.jpg"), to: f).file, in: f)!
+        let cg = SceneRenderer.context.createCGImage(i, from: i.extent)!, input = CIImage(cgImage: cg)
+        let times = await Task.detached { () -> [(String, Double)] in
+            var b: CVPixelBuffer?
+            CVPixelBufferCreate(nil, cg.width, cg.height, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &b)
+            return EffectTemplates.all.map { t in
+                var began = Date()
+                for n in 0..<4 {
+                    // The first frame compiles filters, so it isn't counted.
+                    if n == 1 { began = Date() }
+                    _ = try? SceneRenderer.context.startTask(toRender: Effects.apply(t.name, to: input, time: 1.02 + Double(n) / 30, amount: 0.7), to: CIRenderDestination(pixelBuffer: b!)).waitUntilCompleted()
+                }
+                return (t.name, Date().timeIntervalSince(began) / 3 * 1000)
+            }
+        }.value.sorted { $0.1 > $1.1 }
+        check("all \(times.count) effect templates keep up at 1080p", times[0].1 < 33, "median " + String(format: "%.1f ms, slowest ", times[times.count / 2].1) + times.prefix(8).map { String(format: "%@ %.1f", $0.0, $0.1) }.joined(separator: ", "))
+    }
+
+    /// Camera and microphone, only if they were already allowed. Takes are deleted without being looked at.
+    private static func record(_ store: ProjectStore, _ m: URL) async throws {
+        if AVAudioApplication.shared.recordPermission == .granted {
+            var p = Project(); p.name = "Self test"
+            let f = ProjectStore.folder(p.id)
+            defer { try? FileManager.default.removeItem(at: f) }
+            p.clips = [clip(try await MediaKit.add(m.appendingPathComponent("a.mp4"), to: f))]
+            let e = EditorModel(project: p, store: store), r = VoiceRecorder()
+            for _ in 0..<100 where e.player.currentItem?.status != .readyToPlay { try await Task.sleep(for: .milliseconds(50)) }
+            _ = try await r.start { e.playhead }; e.player.isMuted = true; e.play(); r.align { e.playhead }
+            try await Task.sleep(for: .seconds(1.5))
+            let mode = AVAudioSession.sharedInstance().category, shown = e.playhead, take = r.stop()
+            e.close()
+            var d = 0.0
+            if let take { d = try await AVURLAsset(url: take.url).load(.duration).seconds }
+            if let take { try? FileManager.default.removeItem(at: take.url) }
+            check("voiceover keeps recording while the project plays", mode == .playAndRecord && d > 1.2, String(format: "%.1fs recorded", d))
+            let lead = take?.lead ?? 0
+            check("speech lands where it was spoken", lead > 0 && lead < 1 && abs(d - lead - shown) < 0.12, String(format: "%.2fs recorded before the picture moved, then %.2fs of picture and %.2fs of sound", lead, shown, d - lead))
+        } else { say("SKIP  voiceover: the microphone hasn't been allowed on this device") }
+        if AVCaptureDevice.default(for: .video) == nil { say("SKIP  camera: this device has none") } else if AVCaptureDevice.authorizationStatus(for: .video) == .authorized {
+            let c = CameraEngine()
+            try await c.start(front: false)
+            try await Task.sleep(for: .milliseconds(600))
+            let take = Task { await withCheckedContinuation { (k: CheckedContinuation<URL?, Never>) in c.record { k.resume(returning: $0) } } }
+            try await Task.sleep(for: .seconds(1.5)); c.finish()
+            let url = await take.value; c.stop()
+            let r = url == nil ? nil : try? await MediaKit.add(url!, to: try temp())
+            if let url { try? FileManager.default.removeItem(at: url) }
+            check("camera records a clip", (r?.duration ?? 0) > 1 && (r?.width ?? 0) > 0, r.map { String(format: "%.1fs, %.0fx%.0f, sound %@", $0.duration, $0.width, $0.height, $0.hasAudio ? "yes" : "no") } ?? "no file")
+        } else { say("SKIP  camera: it hasn't been allowed on this device") }
+    }
+
+    /// Puts the editor in a given state for screenshots: `-panel name`, `-design name`, `-effect name`, `-captioned`.
+    static func arrange(_ e: EditorModel) {
+        live = e
+        let args = ProcessInfo.processInfo.arguments
+        func value(_ k: String) -> String? { args.firstIndex(of: k).map { args[$0 + 1] } }
+        if let n = value("-design"), let d = TextTemplates.named(n) { e.addDesign(d) }
+        if let n = value("-effect") { e.addLayer(.effect, n) }
+        if args.contains("-captioned") {
+            let said = ["Welcome", "to", "um", "my", "channel.", "Today", "we", "are", "making", "a", "short", "video."].enumerated().map { CaptionWord(text: $1, start: 0.3 + Double($0) * 0.4, end: 0.62 + Double($0) * 0.4) }
+            e.change { $0.texts += Captioner.lines(said, style: TextStyle()) }
+        }
+        let panels: [String: Panel] = ["effects": .effects, "designs": .designs, "textStyle": .textStyle, "text": .text, "looks": .looks, "adjust": .adjust, "canvas": .canvas]
+        if let n = value("-panel") { e.panel = panels[n] }
+    }
+
+    private static func effectTemplates(_ m: URL) async throws {
+        let f = try temp(), base = SceneRenderer.still(try await MediaKit.add(m.appendingPathComponent("detail.jpg"), to: f).file, in: f)!
+        let z = 240 / base.extent.width, rect = CGRect(x: 0, y: 0, width: 240, height: 240)
+        let ref = SceneRenderer.context.createCGImage(base.transformed(by: .init(scaleX: z, y: z)), from: rect)!
+        let unknown = EffectTemplates.all.flatMap { t in t.steps.filter { !EffectTemplates.known.contains($0.name) }.map { "\(t.name): \($0.name)" } }
+        check("effect templates use real layers", unknown.isEmpty, unknown.joined(separator: ", "))
+        let made = await spread(EffectTemplates.all) { t in
+            let v = [TemplatePreview.previewTime, 0.4].map { SceneRenderer.context.createCGImage(Effects.apply(t.name, to: CIImage(cgImage: ref), time: $0, amount: 0.7), from: rect)! }
+            let p = pixels(v[1])
+            let flat = stride(from: 0, to: p.count, by: 4).allSatisfy { abs(Int(p[$0]) - Int(p[0])) < 4 }
+            return (name: t.name, frames: v, moved: v.map { changed($0, ref) }.max()!, flat: flat, mark: v.map { pixels($0, 24) })
+        }
+        let dead = made.filter { $0.moved < 0.003 }.map(\.name), flat = made.filter(\.flat).map(\.name)
+        check("all \(made.count) effect templates change the picture", dead.isEmpty, dead.joined(separator: ", "))
+        check("no effect template wipes out the picture", flat.isEmpty, flat.joined(separator: ", "))
+        sheet("effect-templates", made.map { ($0.name, $0.frames[0]) }); sheet("effect-templates-late", made.map { ($0.name, $0.frames[1]) })
+        var twins: [String] = []
+        for (n, a) in made.enumerated() {
+            for b in made[(n + 1)...] where zip(a.mark, b.mark).allSatisfy({ x, y in zip(x, y).allSatisfy { abs(Int($0) - Int($1)) < 10 } }) { twins.append("\(a.name) = \(b.name)") }
+        }
+        check("effect templates all look different", twins.isEmpty, twins.joined(separator: ", "))
+    }
+
+    private static func designs() async throws {
+        FontLibrary.load()
+        let missing = TextTemplates.fonts.values.filter { UIFont(name: $0, size: 10) == nil }
+        check("\(TextTemplates.fonts.count) bundled fonts load", missing.isEmpty && FontLibrary.bundled.count == TextTemplates.fonts.count, "\(FontLibrary.bundled.count) registered, missing \(missing)")
+        let shapes = [(1080.0, 1920.0), (1920, 1080), (1080, 1080), (600, 2400), (2400, 600)]
+        let jobs = shapes.flatMap { s in TextTemplates.all.map { (s, $0) } }
+        let found = await spread(jobs) { shape, d in
+            var p = Project(); p.isPhoto = true
+            p.clips = [Clip(media: MediaRef(kind: .image, file: "x", name: "x", duration: 0, width: shape.0, height: shape.1), sourceDuration: 3)]
+            let c = p.size(short: 720)
+            var last = -Double.infinity, out = false, order = true
+            for (n, t) in d.items(in: p, at: 0, length: 3).enumerated() {
+                let s = TextRenderer.size(t, canvas: c), h = s.height * t.transform.scale, w = s.width * t.transform.scale, mid = c.height * (0.5 + t.transform.y)
+                // Transparent padding may cross the edge; the words may not.
+                let slack = 0.45 * t.style.size * 720 * t.transform.scale
+                if mid - h / 2 < -slack || mid + h / 2 > c.height + slack || abs(t.transform.x) * c.width + w / 2 > c.width / 2 + slack { out = true }
+                if d.lines[n].offset == nil { if mid <= last { order = false }; last = mid }
+            }
+            return (name: "\(d.name) \(Int(shape.0))x\(Int(shape.1))", out: out, order: order)
+        }
+        let outside = found.filter(\.out).map(\.name), mixed = found.filter { !$0.order }.map(\.name)
+        check("\(TextTemplates.all.count) text designs stay on screen in \(shapes.count) shapes", outside.isEmpty, outside.joined(separator: ", "))
+        check("text design lines keep their order", mixed.isEmpty, mixed.joined(separator: ", "))
+        let pictures = await spread(TextTemplates.all) { TemplatePreview.design($0) }
+        check("every text design has a preview", pictures.allSatisfy { $0 != nil })
+        sheet("designs", zip(TextTemplates.all, pictures).compactMap { d, i in i.map { (d.name, $0) } })
+        let cards = await spread(EditStyle.all) { TemplatePreview.style($0) }
+        check("every video template has a preview", cards.allSatisfy { $0 != nil })
+        sheet("cards", zip(EditStyle.all, cards).compactMap { s, i in i.map { (s.name, $0) } })
+    }
+
+    private static func units(_ store: ProjectStore, _ m: URL) async throws {
+        let f = try temp()
+        // Editing a design as a unit.
+        var p = Project(); p.name = "Self test"
+        let pf = ProjectStore.folder(p.id)
+        defer { try? FileManager.default.removeItem(at: pf) }
+        p.clips = [clip(try await MediaKit.add(m.appendingPathComponent("b.mp4"), to: pf))]
+        // Temporary files move into the project; everything else is copied.
+        let loose = URL.temporaryDirectory.appendingPathComponent("st-loose.mp4"), source = m.appendingPathComponent("a.mp4")
+        try? FileManager.default.removeItem(at: loose); try FileManager.default.copyItem(at: source, to: loose)
+        let moved = try await MediaKit.add(loose, to: pf)
+        check("importing leaves no temporary copy", !FileManager.default.fileExists(atPath: loose.path) && FileManager.default.fileExists(atPath: pf.appendingPathComponent(moved.file).path) && FileManager.default.fileExists(atPath: source.path))
+        let e = EditorModel(project: p, store: store)
+        e.addDesign(TextTemplates.named("Weekend slab")!)
+        let was = e.project.texts, steps = e.undoStack.count
+        check("design added in one undo step", was.count == 3 && steps == 1 && Set(was.map(\.group)).count == 1)
+        e.place("move") { $0.x += 0.1; $0.scale *= 0.5 }
+        let now = e.project.texts, i = was.firstIndex { $0.id == e.selection?.id }!, o = i == 0 ? 1 : 0
+        check("design moves and scales as one", abs((now[o].transform.y - now[i].transform.y) - (was[o].transform.y - was[i].transform.y) / 2) < 0.001 && abs(now[o].transform.x - was[o].transform.x - 0.1) < 0.03)
+        e.editText { $0.duration -= 0.5 }
+        check("design trims as one", zip(e.project.texts, now).allSatisfy { abs($0.end - $1.end + 0.5) < 0.01 })
+        let gapBefore = e.project.texts[2].transform.y - e.project.texts[0].transform.y
+        e.editText { $0.text = "WEEKEND SALE STARTS ON FRIDAY MORNING" }
+        check("longer words push other lines away", e.project.texts[2].transform.y - e.project.texts[0].transform.y > gapBefore + 0.01)
+        e.duplicateSelected(); check("design duplicates whole", e.project.texts.count == 6 && Set(e.project.texts.map(\.group)).count == 2)
+        e.deleteDesign(); check("design deletes whole", e.project.texts.count == 3)
+        for _ in 0..<20 { e.undo() }; check("undo returns to no text", e.project.texts.isEmpty)
+        e.close()
+        let font = try FontLibrary.add(Bundle.main.url(forResource: "Lobster-Regular", withExtension: "ttf")!)
+        check("font import keeps the file", font == "Lobster-Regular" && FontLibrary.imported.contains(font)); try? FileManager.default.removeItem(at: URL.documentsDirectory.appendingPathComponent("Fonts/Lobster-Regular.ttf"))
+        do { _ = try FontLibrary.add(m.appendingPathComponent("photo.jpg")); check("bad font refused", false) } catch { check("bad font refused", true) }
+        await withTaskGroup(of: (String, Double, Double).self) { g in
+            for l in AudioLab.loops { g.addTask { let t = Date(), r = try? await AudioLab.synth(l.name, in: f); return (l.name, r?.duration ?? 0, Date().timeIntervalSince(t)) } }
+            for await r in g { check("music \(r.0)", r.1 > 4, String(format: "%.1fs made in %.2fs", r.1, r.2)) }
         }
     }
 
@@ -368,6 +935,9 @@ import UIKit
         var p = Project(); p.name = photo ? "Demo photo" : "Demo"
         for old in store.projects where old.name == p.name { store.delete(old) }
         let f = ProjectStore.folder(p.id)
+        // `-file name` opens that one file, for checking layouts at different shapes.
+        let args = ProcessInfo.processInfo.arguments
+        if let n = args.firstIndex(of: "-file") { p.isPhoto = photo; p.clips = [clip(try await MediaKit.add(m.appendingPathComponent(args[n + 1]), to: f))]; try store.save(p); return p }
         let i = try await MediaKit.add(m.appendingPathComponent("photo.jpg"), to: f)
         if photo { p.isPhoto = true; p.clips = [clip(i)]; try store.save(p); return p }
         let b = try await MediaKit.add(m.appendingPathComponent("b.mp4"), to: f), s = try await MediaKit.add(m.appendingPathComponent("speech.mp4"), to: f)

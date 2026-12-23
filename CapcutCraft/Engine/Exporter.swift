@@ -1,6 +1,8 @@
 import AVFoundation
 import CoreImage
 import ImageIO
+import os
+import UIKit
 import UniformTypeIdentifiers
 
 nonisolated struct ExportSettings: Hashable, Sendable {
@@ -27,7 +29,36 @@ nonisolated final class Exporter: @unchecked Sendable {
     }
     private var isStopped: Bool { lock.withLock { stopped } }
 
-    func video(_ project: Project, folder: URL, settings: ExportSettings, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+    /// iOS takes the graphics chip and the encoder away when the app leaves the screen. A file made across that moment
+    /// is broken or has blank frames, so the work starts over once the app is back. `progress` then returns to zero.
+    private func untilWhole(_ progress: @escaping @Sendable (Double) -> Void, _ make: () async throws -> URL) async throws -> URL {
+        var made: Result<URL, Error> = .failure(CancellationError())
+        for _ in 0..<20 {
+            let left = OSAllocatedUnfairLock(initialState: false)
+            let watch = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left.withLock { $0 = true } }
+            defer { NotificationCenter.default.removeObserver(watch) }
+            do { made = .success(try await make()) } catch { made = .failure(error) }
+            if isStopped { break }
+            var away = left.withLock { $0 }
+            if case .failure(let e as NSError) = made, e.domain == AVFoundationErrorDomain, e.code == AVError.Code.operationInterrupted.rawValue { away = true }
+            guard away else { break }
+            if case .success(let u) = made { try? FileManager.default.removeItem(at: u) }
+            progress(0)
+            while await UIApplication.shared.applicationState != .active, !isStopped { try await Task.sleep(for: .milliseconds(200)) }
+        }
+        if isStopped { throw CancellationError() }
+        return try made.get()
+    }
+
+    @concurrent func video(_ project: Project, folder: URL, settings: ExportSettings, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        try await untilWhole(progress) { try await writeVideo(project, folder: folder, settings: settings, progress: progress) }
+    }
+
+    @concurrent func gif(_ project: Project, folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+        try await untilWhole(progress) { try await writeGIF(project, folder: folder, progress: progress) }
+    }
+
+    private func writeVideo(_ project: Project, folder: URL, settings: ExportSettings, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         let built = try await TimelineBuilder.build(project, folder: folder)
         let size = project.size(short: Double(settings.shortSide))
         let reader = try AVAssetReader(asset: built.composition)
@@ -41,6 +72,8 @@ nonisolated final class Exporter: @unchecked Sendable {
         reader.add(frames)
 
         let url = URL.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString.prefix(8)).mp4")
+        var whole = false
+        defer { if !whole { try? FileManager.default.removeItem(at: url) } }
         let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
         let picture = AVAssetWriterInput(mediaType: .video, outputSettings: [
@@ -79,15 +112,22 @@ nonisolated final class Exporter: @unchecked Sendable {
                 nonisolated(unsafe) let output = pair.0, input = pair.1
                 group.addTask {
                     await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                        let queue = DispatchQueue(label: "export.\(n)", qos: .userInitiated), watchdog = DispatchSource.makeTimerSource(queue: queue)
                         nonisolated(unsafe) var finished = false
-                        input.requestMediaDataWhenReady(on: DispatchQueue(label: "export.\(n)", qos: .userInitiated)) {
+                        let finish = {
+                            guard !finished else { return }
+                            finished = true
+                            watchdog.cancel()
+                            if writer.status == .writing { input.markAsFinished() }
+                            done.resume()
+                        }
+                        // A writer that fails can stop asking for frames, and would leave this waiting forever.
+                        watchdog.schedule(deadline: .now() + 1, repeating: 1)
+                        watchdog.setEventHandler { if writer.status != .writing || self.isStopped { finish() } }
+                        watchdog.resume()
+                        input.requestMediaDataWhenReady(on: queue) {
                             while input.isReadyForMoreMediaData, !finished {
-                                guard !self.isStopped, let sample = output.copyNextSampleBuffer(), input.append(sample) else {
-                                    finished = true
-                                    input.markAsFinished()
-                                    done.resume()
-                                    return
-                                }
+                                guard !self.isStopped, let sample = output.copyNextSampleBuffer(), input.append(sample) else { return finish() }
                                 if n == 0 { progress(min(sample.presentationTimeStamp.seconds / total, 1)) }
                             }
                         }
@@ -97,18 +137,20 @@ nonisolated final class Exporter: @unchecked Sendable {
         }
         if isStopped {
             writer.cancelWriting()
-            try? FileManager.default.removeItem(at: url)
             throw CancellationError()
         }
+        // A writer that failed must not be asked for anything more.
+        guard writer.status == .writing else { throw writer.error ?? EngineError("Couldn't finish the video.") }
         if reader.status == .failed { writer.cancelWriting(); throw reader.error ?? EngineError("Couldn't read the project.") }
         writer.endSession(atSourceTime: cm(built.duration))
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? EngineError("Couldn't finish the video.") }
+        whole = true
         progress(1)
         return url
     }
 
-    func gif(_ project: Project, folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
+    private func writeGIF(_ project: Project, folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> URL {
         let built = try await TimelineBuilder.build(project, folder: folder)
         let g = AVAssetImageGenerator(asset: built.composition)
         g.videoComposition = built.videoComposition(project, size: project.size(short: 360), fps: 12)
@@ -116,6 +158,8 @@ nonisolated final class Exporter: @unchecked Sendable {
         g.requestedTimeToleranceAfter = .zero
         let count = max(1, Int(min(built.duration, 15) * 12))
         let url = URL.temporaryDirectory.appendingPathComponent("export-\(UUID().uuidString.prefix(8)).gif")
+        var whole = false
+        defer { if !whole { try? FileManager.default.removeItem(at: url) } }
         guard let out = CGImageDestinationCreateWithURL(url as CFURL, UTType.gif.identifier as CFString, count, nil) else { throw EngineError("Couldn't create the GIF.") }
         CGImageDestinationSetProperties(out, [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]] as CFDictionary)
         for n in 0..<count {
@@ -125,11 +169,12 @@ nonisolated final class Exporter: @unchecked Sendable {
             progress(Double(n + 1) / Double(count))
         }
         guard CGImageDestinationFinalize(out) else { throw EngineError("Couldn't finish the GIF.") }
+        whole = true
         return url
     }
 
     /// One rendered frame at full quality.
-    static func still(_ project: Project, folder: URL, at t: Double, short: Double) async throws -> CGImage {
+    @concurrent static func still(_ project: Project, folder: URL, at t: Double, short: Double) async throws -> CGImage {
         let size = project.size(short: short)
         let needsVideo = (project.clips + project.overlays).contains { !$0.isImage }
         if !needsVideo {
@@ -147,7 +192,7 @@ nonisolated final class Exporter: @unchecked Sendable {
     }
 
     /// The finished soundtrack as an audio file, used for captions.
-    static func soundtrack(_ project: Project, folder: URL) async throws -> URL {
+    @concurrent static func soundtrack(_ project: Project, folder: URL) async throws -> URL {
         let built = try await TimelineBuilder.build(project, folder: folder)
         guard !built.audioTracks.isEmpty else { throw EngineError("There's no sound in this project.") }
         guard let session = AVAssetExportSession(asset: built.composition, presetName: AVAssetExportPresetAppleM4A) else { throw EngineError("Couldn't read the sound.") }

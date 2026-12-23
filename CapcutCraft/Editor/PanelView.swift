@@ -1,10 +1,13 @@
 import AVFoundation
+import os
 import Speech
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct PanelView: View {
     @Bindable var model: EditorModel
     let panel: Panel
+    var room = 800.0
     @State private var group = 0
     @State private var draft = ""
     @State private var adjustKey = AdjustKey.exposure
@@ -14,6 +17,9 @@ struct PanelView: View {
     @State private var voice: String?
     @State private var rate = 0.5
     @State private var tab = 0
+    @State private var search = ""
+    @State private var importingFont = false
+    @State private var fontList = TextRenderer.fonts
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -26,10 +32,17 @@ struct PanelView: View {
                 }.buttonStyle(.plain).accessibilityLabel("Done")
             }
             .padding(.leading, 16).padding(.trailing, 6)
-            ScrollView(.vertical, showsIndicators: false) { content.padding(.horizontal, 16).padding(.bottom, 14).frame(maxWidth: .infinity, alignment: .leading) }
+            // As an overlay the content is measured once, at its real size. Inside the stack it was measured several times.
+            Color.clear.overlay {
+                ScrollView(.vertical, showsIndicators: false) {
+                    // Many panels are a plain list of rows. Without this stack they were drawn on top of each other.
+                    VStack(alignment: .leading, spacing: 10) { content }.padding(.horizontal, 16).padding(.bottom, 14).frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
-        .frame(height: panel == .transcript || panel == .textStyle ? 330 : 262)
+        .frame(height: min(panel == .transcript || panel == .textStyle || panel == .designs || panel == .effects ? 330 : 262, room * 0.42))
         .background(Theme.raised.opacity(0.55))
+        .fileImporter(isPresented: $importingFont, allowedContentTypes: [.font], allowsMultipleSelection: true, onCompletion: addFonts)
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
     }
 
@@ -43,6 +56,7 @@ struct PanelView: View {
         case .text: "Text"
         case .textStyle: "Text style"
         case .stickers: "Stickers"
+        case .designs: "Text templates"
         case .captions: "Captions"
         case .transcript: "Edit by transcript"
         case .speech: "Text to speech"
@@ -72,10 +86,11 @@ struct PanelView: View {
         case .text: text
         case .textStyle: if let t = model.selectedText { style(t.style) { k, f in model.editText(k) { f(&$0.style) } } }
         case .stickers: stickers
+        case .designs: designs
         case .captions: captions
         case .transcript: transcript
         case .speech: speech
-        case .sounds: Flow(spacing: 8) { ForEach(AudioLab.sounds, id: \.self) { n in Chip(title: n, on: false) { model.addSound(n) } } }
+        case .sounds: Flow(spacing: 8) { ForEach(AudioLab.sounds, id: \.self) { n in Chip(title: n, on: false) { model.addSound(n) } } }.probe("row options")
         case .speed: speed
         case .volume: volume
         case .animate: animate
@@ -129,10 +144,16 @@ struct PanelView: View {
     private var effects: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let e = model.selectedEffect, e.kind == .effect { SliderRow(title: "Amount", value: e.amount, range: 0.05...1, reset: 0.7) { v in model.editEffect("amount") { $0.amount = v } } }
-            groups(Effects.groups.map(\.0))
+            Picker("Kind", selection: $tab) { Text("Templates").tag(0); Text("Single effects").tag(1) }.pickerStyle(.segmented).probe("row tabs").onChange(of: tab) { group = 0 }
+            if tab == 0 { SearchField(text: $search, prompt: "Search \(EffectTemplates.all.count) effects") }
+            let singles = Effects.groups + [("Particles", Overlays.particles), ("Frames", Overlays.frames), ("Colour and light", Overlays.washes)]
+            if tab == 1 || search.isEmpty { groups(tab == 0 ? EffectTemplates.categories : singles.map(\.0)) }
+            let names = tab == 1 ? singles[min(group, singles.count - 1)].1 : EffectTemplates.all.filter { search.isEmpty ? $0.category == EffectTemplates.categories[min(group, EffectTemplates.categories.count - 1)] : "\($0.name) \($0.category)".localizedCaseInsensitiveContains(search) }.map(\.name)
+            let basic = tab == 1 && group < Effects.groups.count
+            if names.isEmpty { Text("Nothing matches “\(search)”.").font(.footnote).foregroundStyle(Theme.dim) }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 8) {
-                ForEach(Effects.groups[min(group, Effects.groups.count - 1)].1, id: \.self) { n in
-                    Tile(model: model, title: n, on: model.selectedEffect?.name == n) { Effects.apply(n, to: $0, time: 0.12, amount: 0.8) } action: { model.addLayer(.effect, n) }
+                ForEach(names, id: \.self) { n in
+                    Tile(model: model, title: n, on: model.selectedEffect?.name == n) { basic ? Effects.apply(n, to: $0, time: 0.12, amount: 0.8) : Effects.apply(n, to: $0, time: TemplatePreview.previewTime, amount: 0.7) } action: { model.addLayer(.effect, n) }
                 }
             }
         }
@@ -175,7 +196,7 @@ struct PanelView: View {
         let a = adjustments
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Picker("Section", selection: $tab) { Text("Basic").tag(0); Text("Colours").tag(1); Text("Curve").tag(2) }.pickerStyle(.segmented)
+                Picker("Section", selection: $tab) { Text("Basic").tag(0); Text("Colours").tag(1); Text("Curve").tag(2) }.pickerStyle(.segmented).probe("row tabs")
                 Button("Reset") { setAdjust(nil) { $0 = Adjustments() } }.font(.footnote).tint(Theme.accent).disabled(a.isIdentity)
             }
             if tab == 0 {
@@ -211,32 +232,38 @@ struct PanelView: View {
 
     // MARK: Text
 
+    private var designs: some View {
+        let found = TextTemplates.all.filter { search.isEmpty ? $0.category == TextTemplates.categories[min(group, TextTemplates.categories.count - 1)] : "\($0.name) \($0.category) \($0.lines.map(\.text).joined(separator: " "))".localizedCaseInsensitiveContains(search) }
+        return VStack(alignment: .leading, spacing: 10) {
+            SearchField(text: $search, prompt: "Search \(TextTemplates.all.count) text templates")
+            if search.isEmpty { groups(TextTemplates.categories) }
+            if found.isEmpty { Text("Nothing matches “\(search)”.").font(.footnote).foregroundStyle(Theme.dim) }
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 104), spacing: 8)], spacing: 8) {
+                ForEach(found) { d in
+                    Button { model.addDesign(d) } label: { DesignSwatch(design: d) }.buttonStyle(.plain).accessibilityLabel(d.name)
+                }
+            }
+        }
+    }
+
     private var text: some View {
         VStack(alignment: .leading, spacing: 12) {
             if let t = model.selectedText {
                 if t.isSticker { stickers } else {
-                    TextField("Enter text", text: Binding(get: { t.text }, set: { v in model.editText("type") { $0.text = v; if $0.isCaption { $0.words = [] } } }), axis: .vertical)
-                        .lineLimit(1...4).padding(12).background(Theme.raised, in: .rect(cornerRadius: 10)).focused($typing)
-                    ScrollView(.horizontal, showsIndicators: false) { HStack(spacing: 8) { ForEach(TextPreset.all) { p in presetButton(p, t) } } }
-                    Button { model.panel = .textStyle } label: { Label("Fonts, colours and outline", systemImage: "textformat").font(.footnote.weight(.medium)).frame(minHeight: 40) }.tint(Theme.accent)
+                    TitleField(model: model, id: t.id, text: t.text, typing: $typing).id(t.id)
+                    TitleTools(model: model, id: t.id, caption: t.isCaption).equatable()
                 }
             }
         }
         .onAppear { if model.selectedText?.text == "Your text" { typing = true } }
     }
 
-    private func presetButton(_ p: TextPreset, _ t: TextItem) -> some View {
-        Button {
-            let caption = t.isCaption
-            model.change { q in for i in q.texts.indices where q.texts[i].id == t.id || (caption && q.texts[i].isCaption) { let size = q.texts[i].style.size; q.texts[i].style = p.style; q.texts[i].style.size = size } }
-        } label: { PresetSwatch(style: p.style) }.buttonStyle(.plain).accessibilityLabel(p.id)
-    }
-
     private func style(_ s: TextStyle, _ set: @escaping (String?, (inout TextStyle) -> Void) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(TextRenderer.fonts, id: \.self) { f in
+                LazyHStack(spacing: 8) {
+                    Button { importingFont = true } label: { Label("Add font", systemImage: "plus").font(.footnote.weight(.medium)).padding(.horizontal, 12).frame(height: 38).background(Theme.raised, in: .rect(cornerRadius: 9)).foregroundStyle(Theme.accent) }.buttonStyle(.plain)
+                    ForEach(fontList, id: \.self) { f in
                         Button { set(nil) { $0.font = f } } label: {
                             Text(f.split(separator: "-").first.map(String.init) ?? f).font(Font(TextRenderer.font(TextStyle(font: f), 15))).lineLimit(1).fixedSize()
                                 .padding(.horizontal, 12).frame(height: 38).background(s.font == f ? Theme.accent : Theme.raised, in: .rect(cornerRadius: 9)).foregroundStyle(s.font == f ? .black : .white)
@@ -255,7 +282,14 @@ struct PanelView: View {
             ColorRow(title: "Colour", value: s.color) { c in set("c") { $0.color = c } }
             ColorRow(title: "Outline", value: s.strokeColor) { c in set("sc") { $0.strokeColor = c; if $0.strokeWidth == 0 { $0.strokeWidth = 0.3 } } }
             SliderRow(title: "Outline", value: s.strokeWidth, range: 0...1, reset: 0) { v in set("sw") { $0.strokeWidth = v } }
+            HStack {
+                Chip(title: "Gradient", on: s.gradient != nil) { set(nil) { $0.gradient = $0.gradient == nil ? RGBA(r: 1, g: 0.48, b: 0.27) : nil } }
+                if let g = s.gradient { ColorRow(title: "Fades to", value: g) { c in set("gr") { $0.gradient = c } } }
+            }
             ColorRow(title: "Background", value: s.background, clear: true) { c in set("bg") { $0.background = c } }
+            if s.background.a > 0 {
+                ChipRow(items: ["Rounded"] + Backdrop.allCases.map(\.title), selected: s.backdrop?.title ?? "Rounded") { n in set(nil) { $0.backdrop = Backdrop.allCases.first { $0.title == n } } }
+            }
             SliderRow(title: "Shadow", value: s.shadow, range: 0...1, reset: 0) { v in set("sh") { $0.shadow = v } }
             ColorRow(title: "Glow", value: s.glowColor) { c in set("gc") { $0.glowColor = c; if $0.glow == 0 { $0.glow = 0.7 } } }
             SliderRow(title: "Glow", value: s.glow, range: 0...1, reset: 0) { v in set("gl") { $0.glow = v } }
@@ -266,6 +300,13 @@ struct PanelView: View {
                 Button("Apply to all captions") { model.change { p in for i in p.texts.indices where p.texts[i].isCaption { p.texts[i].style = s } } }.font(.footnote.weight(.medium)).tint(Theme.accent).frame(minHeight: 40)
             }
         }
+    }
+
+    private func addFonts(_ r: Result<[URL], any Error>) {
+        do {
+            for u in try r.get() { let n = try FontLibrary.add(u); model.editText { $0.style.font = n } }
+            fontList = TextRenderer.fonts
+        } catch { model.alert = error.localizedDescription }
     }
 
     private func toggle(_ icon: String, _ on: Bool, _ act: @escaping () -> Void) -> some View {
@@ -286,9 +327,7 @@ struct PanelView: View {
     private var captions: some View {
         let has = model.project.texts.contains(where: \.isCaption)
         return VStack(alignment: .leading, spacing: 12) {
-            Picker("Spoken language", selection: $locale) {
-                ForEach(SFSpeechRecognizer.supportedLocales().map(\.identifier).sorted { name($0) < name($1) }, id: \.self) { Text(name($0)).tag($0) }
-            }.tint(Theme.accent).padding(.leading, -12)
+            ChoiceButton(title: "Spoken language", items: SpeechLists.shared.languages, selected: locale) { locale = $0 }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(TextPreset.all) { p in
@@ -311,31 +350,26 @@ struct PanelView: View {
                 }
             }
         }
-        .onAppear { if !SFSpeechRecognizer.supportedLocales().contains(where: { $0.identifier == locale }) { locale = "en-US" } }
+        .task {
+            await SpeechLists.shared.load()
+            if !SpeechLists.shared.languages.contains(where: { $0.id == locale }) { locale = "en-US" }
+        }
     }
-    private func name(_ id: String) -> String { Locale.current.localizedString(forIdentifier: id) ?? id }
 
     private var transcript: some View {
-        let words = model.transcript
+        let words = model.transcript, fillers = words.indices.filter { Captioner.fillers.contains(words[$0].text.lowercased().trimmingCharacters(in: .punctuationCharacters)) }
         return VStack(alignment: .leading, spacing: 12) {
             if words.isEmpty {
                 Text("Create captions first. Then tap words here to cut them, and their video, out of the project.").font(.subheadline).foregroundStyle(Theme.dim)
                 Button("Create captions") { model.panel = .captions }.tint(Theme.accent).frame(minHeight: 44)
             } else {
                 HStack(spacing: 10) {
-                    Chip(title: "Select fillers", on: false) { picked.formUnion(words.indices.filter { Captioner.fillers.contains(words[$0].text.lowercased().trimmingCharacters(in: .punctuationCharacters)) }) }
+                    if fillers.isEmpty { Text("Tap words to cut them. No “um”s found.").font(.caption).foregroundStyle(Theme.dim) } else { Chip(title: "Select \(fillers.count) filler\(fillers.count == 1 ? "" : "s")", on: false) { picked.formUnion(fillers) } }
                     Spacer()
                     if !picked.isEmpty { Chip(title: "Cut \(picked.count) word\(picked.count == 1 ? "" : "s")", on: true) { model.removeWords(picked); picked = [] } }
                 }
-                Flow(spacing: 4) {
-                    ForEach(words.indices, id: \.self) { i in
-                        let on = picked.contains(i), now = model.playhead >= words[i].start && model.playhead < words[i].end
-                        Text(words[i].text).strikethrough(on).padding(.horizontal, 5).padding(.vertical, 6)
-                            .background(on ? Theme.accent.opacity(0.35) : now ? Color.white.opacity(0.18) : .clear, in: .rect(cornerRadius: 5))
-                            .onTapGesture { if on { picked.remove(i) } else { picked.insert(i) }; model.scrub(to: words[i].start) }
-                            .accessibilityAddTraits(.isButton)
-                    }
-                }
+                .frame(minHeight: 36)
+                WordList(model: model, words: words, picked: $picked)
             }
         }
     }
@@ -344,16 +378,14 @@ struct PanelView: View {
         let source = model.selectedText?.text
         return VStack(alignment: .leading, spacing: 10) {
             TextField("What should it say?", text: $draft, axis: .vertical).lineLimit(1...4).padding(12).background(Theme.raised, in: .rect(cornerRadius: 10)).focused($typing)
-            Picker("Voice", selection: $voice) {
-                Text("Default voice").tag(String?.none)
-                ForEach(AVSpeechSynthesisVoice.speechVoices().sorted { ($0.language, $0.name) < ($1.language, $1.name) }, id: \.identifier) { v in Text("\(v.name) · \(name(v.language))").tag(String?.some(v.identifier)) }
-            }.tint(Theme.accent).padding(.leading, -12)
+            ChoiceButton(title: "Voice", items: [Choice(id: "", name: "Default voice")] + SpeechLists.shared.voices, selected: voice ?? "") { voice = $0.isEmpty ? nil : $0 }
             SliderRow(title: "Pace", value: rate, range: 0.3...0.65, format: { String(format: "%.1fx", $0 * 2) }) { rate = $0 }
             Button { typing = false; model.speak(draft, voice: voice, rate: Float(rate)) } label: {
                 Text("Create speech").font(.subheadline.weight(.semibold)).frame(maxWidth: .infinity, minHeight: 46).background(Theme.accent, in: .rect(cornerRadius: 12)).foregroundStyle(.black)
             }.buttonStyle(.plain).disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .onAppear { if draft.isEmpty, let source { draft = source } }
+        .task { await SpeechLists.shared.load() }
     }
 
     // MARK: Clip tools
@@ -363,7 +395,7 @@ struct PanelView: View {
             SliderRow(title: "Speed", value: log2(a.speed), range: -2...2, reset: 0, format: { String(format: "%.2fx", pow(2, $0)) }) { v in model.editAudio("speed") { $0.speed = pow(2, v) } }
         } else if let c = model.selectedClip {
             VStack(alignment: .leading, spacing: 10) {
-                Picker("Mode", selection: $tab) { Text("Constant").tag(0); Text("Curve").tag(1) }.pickerStyle(.segmented)
+                Picker("Mode", selection: $tab) { Text("Constant").tag(0); Text("Curve").tag(1) }.pickerStyle(.segmented).probe("row tabs")
                 if tab == 0 {
                     SliderRow(title: "Speed", value: log2(c.speed), range: -3.32...4, reset: 0, format: { String(format: "%.2fx", pow(2, $0)) }) { v in model.editClip("speed") { $0.speed = pow(2, v); $0.speedCurve = nil } }
                     HStack { ForEach([0.25, 0.5, 1, 2, 4, 8], id: \.self) { s in Chip(title: String(format: "%gx", s), on: abs(c.speed - s) < 0.01 && c.speedCurve == nil) { model.editClip { $0.speed = s; $0.speedCurve = nil } } } }
@@ -392,7 +424,7 @@ struct PanelView: View {
         let names = tab == 2 ? Animations.loops : Animations.entrances.filter { $0 != "Typewriter" || model.selectedText != nil }
         func set(_ key: String?, _ a: AnimationRef?) { model.editPlaceable(key) { q in if tab == 0 { q.animIn = a } else if tab == 1 { q.animOut = a } else { q.animLoop = a } } }
         return VStack(alignment: .leading, spacing: 10) {
-            Picker("When", selection: $tab) { Text("In").tag(0); Text("Out").tag(1); Text("Loop").tag(2) }.pickerStyle(.segmented)
+            Picker("When", selection: $tab) { Text("In").tag(0); Text("Out").tag(1); Text("Loop").tag(2) }.pickerStyle(.segmented).probe("row tabs")
             Flow(spacing: 8) {
                 Chip(title: "None", on: now == nil) { set(nil, nil) }
                 ForEach(names, id: \.self) { n in Chip(title: n, on: now?.name == n) { set(nil, AnimationRef(name: n, duration: now?.duration ?? (tab == 2 ? 1 : n == "Typewriter" ? 1.2 : 0.5))) } }
@@ -407,9 +439,9 @@ struct PanelView: View {
                 ForEach(MaskShape.allCases, id: \.self) { s in
                     Button { model.editClip { $0.mask.shape = s } } label: { Image(systemName: s.icon).font(.title3).foregroundStyle(m.shape == s ? Theme.accent : .white).frame(maxWidth: .infinity, minHeight: 44) }.buttonStyle(.plain).accessibilityLabel(s.rawValue)
                 }
-            }
+            }.probe("row shapes")
             if m.shape != .none {
-                Toggle("Invert", isOn: Binding(get: { m.inverted }, set: { v in model.editClip { $0.mask.inverted = v } })).font(.caption).tint(Theme.accent)
+                Toggle("Invert", isOn: Binding(get: { m.inverted }, set: { v in model.editClip { $0.mask.inverted = v } })).font(.caption).tint(Theme.accent).probe("row invert")
                 SliderRow(title: "Feather", value: m.feather, range: 0...1, reset: 0.05) { v in model.editClip("mf") { $0.mask.feather = v } }
                 if m.shape != .linear { SliderRow(title: "Size", value: m.size, range: 0.05...2, reset: 0.6) { v in model.editClip("ms") { $0.mask.size = v } } }
                 if m.shape != .linear, m.shape != .mirror { SliderRow(title: "Width", value: m.stretch, range: 0.2...4, reset: 1) { v in model.editClip("mw") { $0.mask.stretch = v } } }
@@ -423,13 +455,13 @@ struct PanelView: View {
     @ViewBuilder private var blend: some View {
         if let c = model.selectedClip {
             SliderRow(title: "Opacity", value: c.transform(at: model.localTime).opacity, range: 0...1, reset: 1) { v in model.place("op") { $0.opacity = v } }
-            Flow(spacing: 8) { ForEach(BlendMode.allCases, id: \.self) { b in Chip(title: b.title, on: c.blend == b) { model.editClip { $0.blend = b } } } }
+            Flow(spacing: 8) { ForEach(BlendMode.allCases, id: \.self) { b in Chip(title: b.title, on: c.blend == b) { model.editClip { $0.blend = b } } } }.probe("row options")
         }
     }
 
     @ViewBuilder private var chroma: some View {
         let k = model.selectedClip?.chroma
-        Toggle("Remove a colour", isOn: Binding(get: { k != nil }, set: { on in model.editClip { $0.chroma = on ? ChromaKey() : nil } })).font(.subheadline).tint(Theme.accent)
+        Toggle("Remove a colour", isOn: Binding(get: { k != nil }, set: { on in model.editClip { $0.chroma = on ? ChromaKey() : nil } })).font(.subheadline).tint(Theme.accent).probe("row switch")
         if let k {
             ColorRow(title: "Colour", value: k.color) { c in model.editClip("kc") { $0.chroma?.color = c } }
             SliderRow(title: "Strength", value: k.strength, range: 0.02...1, reset: 0.35) { v in model.editClip("ks") { $0.chroma?.strength = v } }
@@ -460,12 +492,12 @@ struct PanelView: View {
             let t = p.transform(at: model.localTime)
             if let c = model.selectedClip {
                 Flow(spacing: 8) {
-                    Chip(title: c.fill ? "Fit" : "Fill", on: c.fill) { model.editClip { $0.fill.toggle() } }
+                    Chip(title: "Fill", on: c.fill) { model.editClip { $0.fill.toggle() } }
                     Chip(title: "Flip across", on: c.flipH) { model.editClip { $0.flipH.toggle() } }
                     Chip(title: "Flip down", on: c.flipV) { model.editClip { $0.flipV.toggle() } }
                     Chip(title: "Rotate 90°", on: false) { model.place("r90") { $0.rotation = ($0.rotation + 90).truncatingRemainder(dividingBy: 360) } }
                     Chip(title: "Reset", on: false) { model.place("reset") { $0 = Transform2D() } }
-                }
+                }.probe("row options")
             }
             SliderRow(title: "Scale", value: t.scale, range: 0.05...5, reset: 1) { v in model.place("scale") { $0.scale = v } }
             SliderRow(title: "Rotation", value: t.rotation, range: -180...180, reset: 0, format: { "\(Int($0))°" }) { v in model.place("rot") { $0.rotation = v } }
@@ -481,14 +513,14 @@ struct PanelView: View {
             HStack {
                 Chip(title: "Add or remove here", on: false) { model.toggleKeyframe() }
                 if !p.keyframes.isEmpty { Chip(title: "Clear all", on: false) { let now = p.transform(at: model.localTime); model.editPlaceable { $0.keyframes = []; $0.transform = now } } }
-            }
-            if p.keyframes.isEmpty { Text("Add a keyframe, move the playhead, then drag, pinch or rotate on the canvas.").font(.caption).foregroundStyle(Theme.dim).padding(.top, 6) }
+            }.probe("row buttons")
+            if p.keyframes.isEmpty { Text("Add a keyframe, move the playhead, then drag, pinch or rotate on the canvas.").font(.caption).foregroundStyle(Theme.dim).padding(.top, 6).probe("row hint") }
             ForEach(p.keyframes) { k in
                 HStack {
                     Button { model.scrub(to: start + k.t) } label: { Label(clock(k.t), systemImage: abs(k.t - model.localTime) < 0.08 ? "diamond.fill" : "diamond").font(.footnote.monospacedDigit()).frame(minHeight: 40) }.tint(Theme.accent)
                     Spacer()
                     Picker("Easing", selection: Binding(get: { k.ease }, set: { e in model.editPlaceable { q in if let i = q.keyframes.firstIndex(where: { $0.id == k.id }) { q.keyframes[i].ease = e } } })) { ForEach(Ease.allCases, id: \.self) { Text($0.title).tag($0) } }.tint(.white)
-                }
+                }.probe("row key \(k.t)")
             }
         }
     }
@@ -536,28 +568,311 @@ struct TextPreset: Identifiable {
     ]
 }
 
+/// Captioned words in order. While the project plays only the word being spoken is redrawn, and long
+/// transcripts build just the paragraphs on screen.
+private struct WordList: View {
+    let model: EditorModel
+    let words: [CaptionWord]
+    @Binding var picked: Set<Int>
+    @State private var now = -1
+    private let paragraph = 40
+
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(stride(from: 0, to: words.count, by: paragraph)), id: \.self) { from in
+                Flow(spacing: 4) {
+                    ForEach(from..<min(from + paragraph, words.count), id: \.self) { i in
+                        Word(text: words[i].text, on: picked.contains(i), now: i == now).equatable()
+                            .onTapGesture { if picked.contains(i) { picked.remove(i) } else { picked.insert(i) }; model.scrub(to: words[i].start) }
+                            .accessibilityAddTraits(.isButton)
+                    }
+                }
+            }
+        }
+        .background { Isolate { Color.clear.onChange(of: spoken, initial: true) { _, n in now = n } } }
+    }
+
+    /// Index of the word under the playhead.
+    private var spoken: Int {
+        let t = model.playhead
+        var lo = 0, hi = words.count
+        while lo < hi { let mid = (lo + hi) / 2; if words[mid].start <= t { lo = mid + 1 } else { hi = mid } }
+        return lo > 0 && t < words[lo - 1].end ? lo - 1 : -1
+    }
+
+    private struct Word: View, Equatable {
+        let text: String, on: Bool, now: Bool
+        var body: some View {
+            Text(text).strikethrough(on).padding(.horizontal, 5).padding(.vertical, 6)
+                .background(on ? Theme.accent.opacity(0.35) : now ? Color.white.opacity(0.18) : .clear, in: .rect(cornerRadius: 5))
+        }
+    }
+}
+
+struct Choice: Identifiable, Hashable, Sendable { var id: String; var name: String }
+
+/// Caption languages and voices, named and sorted once, off the main thread.
+@Observable final class SpeechLists {
+    static let shared = SpeechLists()
+    private(set) var languages: [Choice] = []
+    private(set) var voices: [Choice] = []
+
+    func load() async {
+        guard languages.isEmpty else { return }
+        let made = await Task.detached(priority: .userInitiated) {
+            func name(_ id: String) -> String { Locale.current.localizedString(forIdentifier: id) ?? id }
+            return (SFSpeechRecognizer.supportedLocales().map { Choice(id: $0.identifier, name: name($0.identifier)) }.sorted { $0.name < $1.name },
+                    AVSpeechSynthesisVoice.speechVoices().map { (Choice(id: $0.identifier, name: "\($0.name) · \(name($0.language))"), $0.language) }.sorted { ($0.1, $0.0.name) < ($1.1, $1.0.name) }.map(\.0))
+        }.value
+        languages = made.0
+        voices = made.1
+    }
+}
+
+/// A long list behind one button, with search. Its rows exist only while it's open.
+struct ChoiceButton: View {
+    let title: String
+    let items: [Choice]
+    let selected: String
+    let pick: (String) -> Void
+    @State private var open = false
+    @State private var search = ""
+
+    var body: some View {
+        Button { search = ""; open = true } label: {
+            HStack(spacing: 8) {
+                Text(title).foregroundStyle(Theme.dim)
+                Spacer(minLength: 8)
+                Text(items.first { $0.id == selected }?.name ?? "Choose").lineLimit(1).foregroundStyle(Theme.accent)
+                Image(systemName: "chevron.up.chevron.down").font(.caption).foregroundStyle(Theme.accent)
+            }
+            .font(.subheadline).padding(.horizontal, 12).frame(minHeight: 44).background(Theme.raised, in: .rect(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .probe("row choice \(title)")
+        .sheet(isPresented: $open) {
+            NavigationStack {
+                List(items.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { c in
+                    Button { pick(c.id); open = false } label: {
+                        HStack { Text(c.name); Spacer(); if c.id == selected { Image(systemName: "checkmark").foregroundStyle(Theme.accent) } }.contentShape(.rect)
+                    }.buttonStyle(.plain)
+                }
+                .searchable(text: $search, placement: .navigationBarDrawer(displayMode: .always))
+                .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Done") { open = false } }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationBackground(Theme.back)
+        }
+    }
+}
+
+/// A key press redraws this field straight away; the picture and timeline follow a frame later.
+private struct TitleField: View {
+    let model: EditorModel
+    let id: UUID, text: String
+    @FocusState.Binding var typing: Bool
+    /// What was typed but hasn't reached the project yet.
+    @State private var draft: String?
+
+    var body: some View {
+        TextField("Enter text", text: Binding(get: { draft ?? text }, set: type), axis: .vertical)
+            .lineLimit(1...4).padding(12).background(Theme.raised, in: .rect(cornerRadius: 10)).focused($typing)
+            .onDisappear { if let draft { store(draft) } }
+    }
+    private func type(_ v: String) {
+        let waiting = draft != nil
+        guard waiting || v != text else { return }
+        draft = v
+        guard !waiting else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(12))
+            guard let v = draft else { return }
+            draft = nil
+            store(v)
+        }
+    }
+    private func store(_ v: String) { model.editText("type", of: id) { $0.text = v; if $0.isCaption { $0.words = [] } } }
+}
+
+/// Ready-made styles and the ways on from here. None of it depends on the words.
+private struct TitleTools: View, Equatable {
+    let model: EditorModel
+    let id: UUID, caption: Bool
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.id == b.id && a.caption == b.caption }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(TextPreset.all) { p in
+                        Button {
+                            model.change { q in for i in q.texts.indices where q.texts[i].id == id || (caption && q.texts[i].isCaption) { let size = q.texts[i].style.size; q.texts[i].style = p.style; q.texts[i].style.size = size } }
+                        } label: { PresetSwatch(style: p.style) }.buttonStyle(.plain).accessibilityLabel(p.id)
+                    }
+                }
+            }
+            Button { model.panel = .textStyle } label: { Label("Fonts, colours and outline", systemImage: "textformat").font(.footnote.weight(.medium)).frame(minHeight: 40) }.tint(Theme.accent)
+            if !caption { Button { model.panel = .designs } label: { Label("Text templates", systemImage: "textformat.alt").font(.footnote.weight(.medium)).frame(minHeight: 40) }.tint(Theme.accent) }
+        }
+    }
+}
+
 /// Drawn by the same renderer the video uses, so the swatch is the real result.
 struct PresetSwatch: View {
     var style: TextStyle
+    @State private var image: CGImage?
     var body: some View {
         ZStack {
             Color(white: 0.24)
             if let i = image { Image(decorative: i, scale: 1).resizable().scaledToFit().padding(2) }
         }
         .frame(width: 74, height: 54).clipShape(.rect(cornerRadius: 10))
+        .task(id: style) { let s = style; image = await PreviewQueue.draw { Self.draw(s) } }
     }
-    private var image: CGImage? {
+    nonisolated private static func draw(_ style: TextStyle) -> CGImage? {
         var s = style
         s.size = 0.34
         var t = TextItem(text: "Hi you", start: 0, style: s)
         t.words = [CaptionWord(text: "Hi", start: 0, end: 1), CaptionWord(text: "you", start: 1, end: 2)]
         let key = "\(s.hashValue)" as NSString
-        if let hit = Self.cache.object(forKey: key) { return hit.value }
+        if let hit = cache.object(forKey: key) { return hit.value }
         guard let ci = TextRenderer.image(t, canvas: CGSize(width: 220, height: 160), at: 0.5, reveal: 1, detail: 1), let cg = SceneRenderer.context.createCGImage(ci, from: ci.extent) else { return nil }
-        Self.cache.setObject(Box(cg), forKey: key)
+        cache.setObject(Box(cg), forKey: key)
         return cg
     }
-    private static let cache = NSCache<NSString, Box<CGImage>>()
+    nonisolated(unsafe) private static let cache = NSCache<NSString, Box<CGImage>>()
+}
+
+struct SearchField: View {
+    @Binding var text: String
+    var prompt: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass").foregroundStyle(Theme.dim)
+            TextField(prompt, text: $text).autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
+            if !text.isEmpty { Button { text = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.dim).frame(width: 32, height: 36) }.accessibilityLabel("Clear search") }
+        }
+        .font(.subheadline).padding(.leading, 12).padding(.trailing, 4).frame(height: 38).background(Theme.raised, in: .rect(cornerRadius: 10)).probe("row search")
+    }
+}
+
+/// Draws list pictures two at a time, skipping any that scrolled away while waiting, so lists stay
+/// smooth and the preview keeps the graphics chip.
+nonisolated enum PreviewQueue {
+    private static let queue: OperationQueue = { let q = OperationQueue(); q.maxConcurrentOperationCount = 2; q.qualityOfService = .utility; return q }()
+    static func draw(_ job: @escaping @Sendable () -> CGImage?) async -> CGImage? {
+        let gone = OSAllocatedUnfairLock(initialState: false)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { c in queue.addOperation { c.resume(returning: gone.withLock { $0 } ? nil : job()) } }
+        } onCancel: { gone.withLock { $0 = true } }
+    }
+}
+
+/// Pictures for the template lists, drawn off the main thread by the export renderer.
+nonisolated enum TemplatePreview {
+    private static let store: NSCache<NSString, Box<CGImage>> = { let c = NSCache<NSString, Box<CGImage>>(); c.countLimit = 120; return c }()
+    /// A moment when beat effects are at full strength and moving light is in frame.
+    static let previewTime = 1.02
+    static func cached(_ key: String) -> CGImage? { store.object(forKey: key as NSString)?.value }
+
+    /// Cropped to the words, so a small caption reads as well in the list as a big title.
+    static func design(_ d: TextTemplate) -> CGImage? {
+        var p = Project(); p.ratio = .r1x1; p.isPhoto = true
+        let size = CGSize(width: 640, height: 640), items = d.items(in: p, at: 0, length: 3)
+        var box = CGRect.null
+        for t in items {
+            let s = TextRenderer.size(t, canvas: size), w = s.width * t.transform.scale, h = s.height * t.transform.scale + abs(sin(t.transform.rotation * .pi / 180)) * w
+            box = box.union(CGRect(x: size.width * (0.5 + t.transform.x) - w / 2, y: size.height * (0.5 - t.transform.y) - h / 2, width: w, height: h))
+        }
+        let w = max(box.width, box.height * 1.25, size.width * 0.42) * 1.12, crop = CGRect(x: box.midX - w / 2, y: box.midY - w / 2.5, width: w, height: w / 1.25)
+        let whole = composed(items, over: RGBA(r: 0.22, g: 0.25, b: 0.32).image(crop), size), z = 320 / w
+        return keep("t" + d.name, SceneRenderer.context.createCGImage(whole.moved(-crop.minX, -crop.minY).transformed(by: .init(scaleX: z, y: z)), from: CGRect(x: 0, y: 0, width: 320, height: 256)))
+    }
+    static func style(_ s: EditStyle) -> CGImage? {
+        var p = Project(); p.ratio = s.ratio
+        let full = p.size(short: 240)
+        var i = scene(full, seed: s.name.utf8.reduce(0) { $0 &* 31 &+ Int($1) } & 0xffff)
+        i = ColorEngine.look(i, s.look, 0.85)
+        if let e = s.effect { i = Effects.apply(e, to: i, time: previewTime, amount: s.effectAmount) }
+        var items: [TextItem] = []
+        if let d = s.design.flatMap(TextTemplates.named) { items = d.items(in: still(p), at: 0, length: 3, main: s.words) }
+        else { items = [TextItem(text: s.name, start: 0, style: s.title)] }
+        return keep("v" + s.name, compose(items, over: i, full))
+    }
+    private static func still(_ p: Project) -> Project { var q = p; q.isPhoto = true; return q }
+    private static func keep(_ key: String, _ i: CGImage?) -> CGImage? { if let i { store.setObject(Box(i), forKey: key as NSString) }; return i }
+
+    private static func compose(_ items: [TextItem], over base: CIImage, _ size: CGSize) -> CGImage? {
+        SceneRenderer.context.createCGImage(composed(items, over: base, size), from: CGRect(origin: .zero, size: size))
+    }
+    private static func composed(_ items: [TextItem], over base: CIImage, _ size: CGSize) -> CIImage {
+        items.reduce(base) { out, t in
+            guard let i = TextRenderer.image(t, canvas: size, at: 1, reveal: 1, detail: 1) else { return out }
+            return i.transformed(by: CGAffineTransform(translationX: size.width * (0.5 + t.transform.x), y: size.height * (0.5 - t.transform.y))
+                .rotated(by: -t.transform.rotation * .pi / 180).scaledBy(x: t.transform.scale, y: t.transform.scale)).composited(over: out)
+        }
+    }
+
+    /// A small landscape: sky, sun and hills, different for each template.
+    private static func scene(_ s: CGSize, seed: Int) -> CIImage {
+        func r(_ n: Int) -> Double { Effects.noise(Double(seed % 997) + Double(n) * 7.3) * 0.5 + 0.5 }
+        let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.opaque = true
+        let cg = UIGraphicsImageRenderer(size: s, format: f).image { c in
+            let g = c.cgContext, hue = 0.5 + 0.12 * r(1), warm = 0.03 + 0.08 * r(2)
+            let sky = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB), colors: [UIColor(hue: hue, saturation: 0.6, brightness: 0.8, alpha: 1).cgColor, UIColor(hue: warm, saturation: 0.5, brightness: 1, alpha: 1).cgColor] as CFArray, locations: [0, 1])!
+            g.drawLinearGradient(sky, start: .zero, end: CGPoint(x: 0, y: s.height * 0.75), options: .drawsAfterEndLocation)
+            let sun = min(s.width, s.height) * (0.06 + 0.04 * r(3))
+            g.setFillColor(UIColor(white: 1, alpha: 0.9).cgColor)
+            g.fillEllipse(in: CGRect(x: s.width * (0.15 + 0.6 * r(4)), y: s.height * (0.12 + 0.12 * r(5)), width: sun * 2, height: sun * 2))
+            for n in 0..<3 {
+                let base = s.height * (0.55 + 0.14 * Double(n)), p = CGMutablePath()
+                p.move(to: CGPoint(x: 0, y: s.height)); p.addLine(to: CGPoint(x: 0, y: base))
+                for x in stride(from: 0, through: s.width + 6, by: 6) { p.addLine(to: CGPoint(x: x, y: base - sin(x / s.width * (4 + 4 * r(n + 6)) + r(n + 9) * 6) * s.height * 0.06)) }
+                p.addLine(to: CGPoint(x: s.width, y: s.height)); p.closeSubpath()
+                g.setFillColor(UIColor(hue: 0.35 + 0.25 * r(12), saturation: 0.45, brightness: 0.62 - 0.17 * Double(n), alpha: 1).cgColor); g.addPath(p); g.fillPath()
+            }
+        }.cgImage!
+        return CIImage(cgImage: cg)
+    }
+}
+
+struct DesignSwatch: View {
+    let design: TextTemplate
+    @State private var image: CGImage?
+    var body: some View {
+        VStack(spacing: 4) {
+            Color(red: 0.22, green: 0.25, blue: 0.32).aspectRatio(1.25, contentMode: .fit)
+                .overlay { if let image { Image(decorative: image, scale: 1).resizable().scaledToFit() } }
+                .clipShape(.rect(cornerRadius: 10))
+            Text(design.name).font(.caption2).lineLimit(1)
+        }
+        .task(id: design.name) {
+            image = TemplatePreview.cached("t" + design.name)
+            let d = design
+            if image == nil { image = await PreviewQueue.draw { TemplatePreview.design(d) } }
+        }
+    }
+}
+
+struct StyleCard: View {
+    let style: EditStyle
+    @State private var image: CGImage?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Theme.raised.aspectRatio(0.8, contentMode: .fit)
+                .overlay { if let image { Image(decorative: image, scale: 1).resizable().scaledToFit() } }
+                .clipShape(.rect(cornerRadius: 14))
+            Text(style.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+            Text(style.blurb).font(.caption).foregroundStyle(Theme.dim).lineLimit(2, reservesSpace: true).multilineTextAlignment(.leading)
+            Text("\(style.ratio.rawValue) · \(style.music ?? "No music")").font(.caption2).foregroundStyle(Theme.accent).lineLimit(1)
+        }
+        .task(id: style.name) {
+            image = TemplatePreview.cached("v" + style.name)
+            let s = style
+            if image == nil { image = await PreviewQueue.draw { TemplatePreview.style(s) } }
+        }
+    }
 }
 
 /// Preview tile that runs the real filter on the current clip.
@@ -580,14 +895,21 @@ struct Tile: View {
             }
         }
         .buttonStyle(.plain)
-        .task(id: "\(title)\(model.previews.version > 0)") {
-            guard image == nil, let c = model.selectedClip ?? model.project.placed.last(where: { model.playhead >= $0.start })?.clip ?? model.project.clips.first,
-                  let base = model.previews.thumb(c.media, at: c.sourceStart + 0.5) else { return }
+        .task(id: title) {
+            guard image == nil, let c = model.selectedClip ?? model.project.placed.last(where: { model.playhead >= $0.start })?.clip ?? model.project.clips.first else { return }
+            // The first call asks for the frame; a video takes a moment to decode it.
+            let t = c.sourceStart + min(0.5, c.sourceDuration / 2)
+            var ready = model.previews.thumb(c.media, at: t)
+            for _ in 0..<200 where ready == nil && !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)); ready = model.previews.thumb(c.media, at: t) }
+            guard let base = ready else { return }
             let f = filter
-            image = await Task.detached(priority: .utility) {
+            image = await PreviewQueue.draw {
                 let i = CIImage(cgImage: base)
                 return SceneRenderer.context.createCGImage(f(i), from: i.extent)
-            }.value
+            }
+            #if DEBUG
+            if image != nil { SelfTest.tiles += 1 }
+            #endif
         }
     }
 }

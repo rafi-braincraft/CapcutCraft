@@ -11,7 +11,7 @@ enum Selection: Hashable {
 }
 
 enum Panel: Hashable {
-    case canvas, background, effects, looks, adjust, hsl, curves, text, textStyle, stickers, captions, transcript, speech, sounds
+    case canvas, background, effects, looks, adjust, hsl, curves, text, textStyle, stickers, captions, transcript, speech, sounds, designs
     case speed, volume, animate, mask, blend, chroma, crop, transform, keyframes, voice, transition(UUID), layer
 }
 
@@ -19,6 +19,10 @@ enum Panel: Hashable {
     struct Busy { var title: String; var progress: Double? }
 
     private(set) var project: Project
+    /// Kept beside the project so views that need only these aren't refreshed by every edit.
+    private(set) var outline: Project
+    private(set) var duration: Double
+    private(set) var mainDuration: Double
     var playhead = 0.0
     private(set) var playing = false
     var selection: Selection?
@@ -43,34 +47,41 @@ enum Panel: Hashable {
     @ObservationIgnored private var built: BuiltTimeline?
     @ObservationIgnored private var builtKey: Int?
     @ObservationIgnored private var stale = false
+    @ObservationIgnored private var swapping = false
     @ObservationIgnored private var refreshing: Task<Void, Never>?
     @ObservationIgnored private var saving: Task<Void, Never>?
     @ObservationIgnored private var work: Task<Void, Never>?
     @ObservationIgnored private var lastEdit: (key: String, at: Date)?
-    @ObservationIgnored private var observer: Any?
+    @ObservationIgnored private let clockwork = Ticker()
+    /// Photo and video editors never turn into each other, so views can read this without watching the project.
+    let isPhoto: Bool
     @ObservationIgnored private var seekTarget: Double?
     @ObservationIgnored private var seekingNow = false
+    @ObservationIgnored private var presses = 0
     /// While a finger is trimming, the timeline updates but playback is rebuilt only on release.
     @ObservationIgnored var holdRefresh = false { didSet { if oldValue && !holdRefresh { refresh() } } }
 
     init(project: Project, store: ProjectStore) {
         self.project = project
         self.store = store
+        isPhoto = project.isPhoto
+        outline = project.outline
+        duration = project.duration
+        mainDuration = project.mainDuration
         folder = ProjectStore.folder(project.id)
         previews = MediaPreviews(folder: folder)
         player.actionAtItemEnd = .pause
-        observer = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
-            MainActor.assumeIsolated {
-                guard let self, self.playing else { return }
-                self.playhead = min(max(t.seconds, 0), self.duration)
-                if self.player.rate == 0, self.playhead >= self.duration - 0.06 { self.playing = false }
-            }
-        }
         if project.isPhoto, let c = project.clips.first { selection = .clip(c.id) }
         refresh()
     }
 
-    var duration: Double { project.duration }
+    /// Writes a waiting edit straight away, before the system can suspend the app.
+    func saveNow() {
+        guard saving != nil else { return }
+        saving?.cancel()
+        saving = nil
+        store.autosave(project)
+    }
 
     func close() {
         player.pause()
@@ -79,13 +90,12 @@ enum Panel: Hashable {
         statusWatch = nil
         work?.cancel()
         saving?.cancel()
-        if let observer { player.removeTimeObserver(observer) }
-        observer = nil
+        clockwork.stop()
         player.replaceCurrentItem(with: nil)
         try? store.save(project)
         let p = project
         ProjectStore.clean(p)
-        Task { await ProjectStore.makeCover(p); store.reload() }
+        Task { await ProjectStore.makeCover(p); store.reload(); SceneRenderer.forget() }
     }
 
     // MARK: Editing and undo
@@ -94,6 +104,7 @@ enum Panel: Hashable {
     func change(_ key: String? = nil, _ edit: (inout Project) -> Void) {
         var next = project
         edit(&next)
+        keepTogether(&next)
         guard next != project else { return }
         let now = Date()
         if key == nil || lastEdit?.key != key || now.timeIntervalSince(lastEdit!.at) > 1 {
@@ -101,8 +112,25 @@ enum Panel: Hashable {
             if undoStack.count > 80 { undoStack.removeFirst() }
         }
         lastEdit = key.map { ($0, now) }
-        redoStack = []
+        if !redoStack.isEmpty { redoStack = [] }
         commit(next)
+    }
+
+    /// Lines of one text design start, end and move along the timeline as a unit.
+    private func keepTogether(_ p: inout Project) {
+        guard p.texts.contains(where: { $0.group != nil }) else { return }
+        let old = Dictionary(project.texts.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        let moved = p.texts.filter { t in t.group != nil && old[t.id].map { $0.group == t.group && ($0.start != t.start || $0.duration != t.duration) } ?? false }
+        for g in Set(moved.compactMap(\.group)) {
+            let mine = moved.filter { $0.group == g }
+            guard mine.count < p.texts.filter({ $0.group == g }).count, let a = mine.first, let b = old[a.id] else { continue }
+            let from = a.start - b.start, to = a.end - b.end
+            for i in p.texts.indices where p.texts[i].group == g && !mine.contains(where: { $0.id == p.texts[i].id }) {
+                let end = p.texts[i].end + to
+                p.texts[i].start = max(0, min(p.texts[i].start + from, end - 0.1))
+                p.texts[i].duration = max(end - p.texts[i].start, 0.1)
+            }
+        }
     }
 
     func undo() { guard let p = undoStack.popLast() else { return }; redoStack.append(project); lastEdit = nil; commit(p) }
@@ -110,6 +138,8 @@ enum Panel: Hashable {
 
     private func commit(_ p: Project) {
         project = p
+        let shape = p.outline
+        if shape != outline { outline = shape; duration = p.duration; mainDuration = p.mainDuration }
         if let s = selection, !exists(s) { selection = nil; panel = nil }
         if playhead > duration { playhead = duration }
         refresh()
@@ -117,7 +147,8 @@ enum Panel: Hashable {
         saving = Task {
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled else { return }
-            try? store.save(project)
+            store.autosave(project)
+            saving = nil
         }
     }
 
@@ -145,7 +176,7 @@ enum Panel: Hashable {
         }
     }
 
-    private var previewSize: CGSize { project.size(short: project.isPhoto ? 1080 : 720) }
+    private var previewSize: CGSize { project.size(short: project.isPhoto ? 1080 : 720, long: 2560) }
 
     private func apply() async {
         let p = project
@@ -160,8 +191,10 @@ enum Panel: Hashable {
                 item.audioTimePitchAlgorithm = .spectral
                 if !usesPump { item.videoComposition = b.videoComposition(p, size: previewSize, fps: 30); watch(item) }
                 item.audioMix = b.audioMix(p)
+                swapping = true
                 player.replaceCurrentItem(with: item)
                 await player.seek(to: cm(min(playhead, max(p.duration - 0.02, 0))), toleranceBefore: .zero, toleranceAfter: .zero)
+                swapping = false
                 if playing { player.play() }
             } catch { alert = error.localizedDescription }
         } else if let b = built, let item = player.currentItem {
@@ -218,15 +251,38 @@ enum Panel: Hashable {
     func play() {
         guard duration > 0 else { return }
         if playhead >= duration - 0.05 { playhead = 0 }
-        try? AVAudioSession.sharedInstance().setCategory(.playback)
-        try? AVAudioSession.sharedInstance().setActive(true)
         playing = true
-        let from = playhead
+        presses += 1
+        let from = playhead, press = presses
         Task {
+            await Self.soundOn()
+            guard playing, press == presses else { return }
             await player.seek(to: cm(from), toleranceBefore: .zero, toleranceAfter: .zero)
-            guard playing else { return }
+            guard playing, press == presses else { return }
             player.play()
             startPump()
+            follow()
+        }
+    }
+
+    /// Turning sound on can take a while, so it never happens on the main thread.
+    @concurrent private static func soundOn() async {
+        let s = AVAudioSession.sharedInstance()
+        // A voiceover plays the project while recording; plain playback mode would cut the microphone.
+        if s.category != .playAndRecord { try? s.setCategory(.playback) }
+        try? s.setActive(true)
+    }
+
+    /// Moves the playhead with the player on every other refresh of a 120 Hz screen.
+    private func follow() {
+        clockwork.start(rate: 60) { [weak self] _ in
+            guard let self, playing else { return false }
+            // A rebuilt timeline starts at zero until its first seek lands.
+            guard !swapping else { return true }
+            let t = min(max(player.currentTime().seconds, 0), duration)
+            if t != playhead { playhead = t }
+            if player.rate == 0, playhead >= duration - 0.06 { playing = false; return false }
+            return true
         }
     }
 
@@ -270,9 +326,28 @@ enum Panel: Hashable {
             else if let i = p.overlays.firstIndex(where: { $0.id == id }) { f(&p.overlays[i]) }
         }
     }
-    func editText(_ key: String? = nil, _ f: (inout TextItem) -> Void) {
-        guard let id = selection?.id else { return }
-        change(key.map { $0 + id.uuidString }) { p in if let i = p.texts.firstIndex(where: { $0.id == id }) { f(&p.texts[i]) } }
+    func editText(_ key: String? = nil, of item: UUID? = nil, _ f: (inout TextItem) -> Void) {
+        guard let id = item ?? selection?.id else { return }
+        change(key.map { $0 + id.uuidString }) { p in
+            guard let i = p.texts.firstIndex(where: { $0.id == id }) else { return }
+            let old = p.texts[i]
+            f(&p.texts[i])
+            let new = p.texts[i]
+            // A line that grew or shrank pushes the rest of its design, so lines never overlap.
+            guard let g = new.group, old.text != new.text || old.style != new.style else { return }
+            let canvas = p.size(short: 720), a = TextRenderer.size(old, canvas: canvas), b = TextRenderer.size(new, canvas: canvas)
+            let push = (b.height - a.height) / canvas.height * new.transform.scale / 2
+            if new.style.align == .left, old.style.align == .left {
+                let d = (b.width - a.width) / canvas.width * new.transform.scale / 2
+                p.texts[i].transform.x += d
+                for k in p.texts[i].keyframes.indices { p.texts[i].keyframes[k].value.x += d }
+            }
+            for n in p.texts.indices where n != i && p.texts[n].group == g && abs(p.texts[n].transform.y - new.transform.y) > 0.001 {
+                let d = p.texts[n].transform.y > new.transform.y ? push : -push
+                p.texts[n].transform.y += d
+                for k in p.texts[n].keyframes.indices { p.texts[n].keyframes[k].value.y += d }
+            }
+        }
     }
     func editAudio(_ key: String? = nil, _ f: (inout AudioItem) -> Void) {
         guard let id = selection?.id else { return }
@@ -288,7 +363,25 @@ enum Panel: Hashable {
     var localTime: Double { selection.map { playhead - start(of: $0.id) } ?? 0 }
     func place(_ key: String, _ f: (inout Transform2D) -> Void) {
         let t = localTime
-        if selectedText != nil { editText(key) { var v = $0.transform(at: t); f(&v); $0.setTransform(v, at: t) } }
+        if let item = selectedText {
+            change(key + item.id.uuidString) { p in
+                let a = item.transform(at: t)
+                var b = a
+                f(&b)
+                let canvas = p.size(short: 720), k = b.scale / max(a.scale, 0.001), turn = (b.rotation - a.rotation) * .pi / 180, now = playhead
+                for i in p.texts.indices where p.texts[i].id == item.id || (item.group != nil && p.texts[i].group == item.group) {
+                    if p.texts[i].id == item.id { p.texts[i].setTransform(b, at: t); continue }
+                    let local = now - p.texts[i].start
+                    var o = p.texts[i].transform(at: local)
+                    let dx = (o.x - a.x) * canvas.width * k, dy = (o.y - a.y) * canvas.height * k
+                    o.x = b.x + (dx * cos(turn) - dy * sin(turn)) / canvas.width
+                    o.y = b.y + (dx * sin(turn) + dy * cos(turn)) / canvas.height
+                    o.scale *= k; o.rotation += b.rotation - a.rotation
+                    o.opacity = min(max(o.opacity + b.opacity - a.opacity, 0), 1)
+                    p.texts[i].setTransform(o, at: local)
+                }
+            }
+        }
         else { editClip(key) { var v = $0.transform(at: t); f(&v); $0.setTransform(v, at: t) } }
     }
     func editPlaceable(_ key: String? = nil, _ f: (inout any Placeable) -> Void) {
@@ -343,8 +436,11 @@ enum Panel: Hashable {
         }
     }
 
-    func addAudio(_ m: MediaRef, at time: Double? = nil) {
+    /// `lead` is how much of the beginning to leave out. It can be brought back by trimming.
+    func addAudio(_ m: MediaRef, at time: Double? = nil, skipping lead: Double = 0) {
         var a = AudioItem(media: m, start: time ?? playhead, sourceDuration: m.duration)
+        a.sourceStart = max(0, min(lead, m.duration - 0.1))
+        a.sourceDuration -= a.sourceStart
         change { p in
             a.lane = free(p, a.start, a.duration, p.audios.map { ($0.lane, $0.start, $0.duration) })
             p.audios.append(a)
@@ -362,6 +458,30 @@ enum Panel: Hashable {
         }
         selection = .text(t.id)
     }
+
+    /// Adds every line of a design in one undo step. With a design already selected, swaps it and keeps the main words.
+    func addDesign(_ d: TextTemplate) {
+        let old = selectedText.flatMap { t in t.group.map { g in project.texts.filter { $0.group == g } } ?? (t.isCaption || t.isSticker ? nil : [t]) }
+        let start = old?.map(\.start).min() ?? (project.isPhoto ? 0 : playhead)
+        let length = old.map { ($0.map(\.end).max() ?? 0) - start } ?? (project.isPhoto ? duration : min(4, max(duration - playhead, 1)))
+        let words = old?.count == 1 && old?[0].text != "Your text" ? old?[0].text : nil
+        var main: UUID?
+        change { p in
+            if let old { let ids = Set(old.map(\.id)); p.texts.removeAll { ids.contains($0.id) } }
+            let items = d.items(in: p, at: start, length: length, main: words)
+            main = items[d.main].id
+            for var t in items {
+                t.lane = free(p, t.start, t.duration, p.texts.map { ($0.lane, $0.start, $0.duration) })
+                p.texts.append(t)
+            }
+        }
+        if let main { selection = .text(main) }
+        // Show the finished design, not the first frame of its entrance.
+        if !project.isPhoto, !playing { scrub(to: min(start + min(1.2, length * 0.6), duration)) }
+    }
+
+    func ungroup() { if let g = selectedText?.group { change { p in for i in p.texts.indices where p.texts[i].group == g { p.texts[i].group = nil } } } }
+    func deleteDesign() { if let g = selectedText?.group { change { p in p.texts.removeAll { $0.group == g } } }; panel = nil }
 
     func addLayer(_ kind: LayerKind, _ name: String) {
         if case .effect = selection, let e = selectedEffect, e.kind == kind {
@@ -405,23 +525,27 @@ enum Panel: Hashable {
                 p.overlays[i] = o.sliced(from: 0, to: a)
                 p.overlays.append(tail)
             case .text(let id):
-                guard let i = p.texts.firstIndex(where: { $0.id == id }) else { return }
-                var a = p.texts[i], b = a
-                let cut = t - a.start
-                b.id = UUID(); b.start = t; b.duration = a.end - t; b.animIn = nil
-                a.duration = cut; a.animOut = nil
-                a.sliceKeyframes(from: 0, to: cut)
-                b.sliceKeyframes(from: cut, to: cut + b.duration)
-                if !a.words.isEmpty {
-                    b.words = a.words.filter { $0.start >= cut }.map { CaptionWord(text: $0.text, start: $0.start - cut, end: $0.end - cut) }
-                    a.words = a.words.filter { $0.start < cut }
-                    if !a.words.isEmpty, !b.words.isEmpty {
-                        a.text = a.words.map(\.text).joined(separator: " ")
-                        b.text = b.words.map(\.text).joined(separator: " ")
+                let next = UUID()
+                guard let first = p.texts.first(where: { $0.id == id }) else { return }
+                for i in p.texts.indices where p.texts[i].id == id || (first.group != nil && p.texts[i].group == first.group && p.texts[i].start < t - 0.05 && p.texts[i].end > t + 0.05) {
+                    var a = p.texts[i], b = a
+                    b.group = first.group.map { _ in next }
+                    let cut = t - a.start
+                    b.id = UUID(); b.start = t; b.duration = a.end - t; b.animIn = nil
+                    a.duration = cut; a.animOut = nil
+                    a.sliceKeyframes(from: 0, to: cut)
+                    b.sliceKeyframes(from: cut, to: cut + b.duration)
+                    if !a.words.isEmpty {
+                        b.words = a.words.filter { $0.start >= cut }.map { CaptionWord(text: $0.text, start: $0.start - cut, end: $0.end - cut) }
+                        a.words = a.words.filter { $0.start < cut }
+                        if !a.words.isEmpty, !b.words.isEmpty {
+                            a.text = a.words.map(\.text).joined(separator: " ")
+                            b.text = b.words.map(\.text).joined(separator: " ")
+                        }
                     }
+                    p.texts[i] = a
+                    p.texts.append(b)
                 }
-                p.texts[i] = a
-                p.texts.append(b)
             case .audio(let id):
                 guard let i = p.audios.firstIndex(where: { $0.id == id }) else { return }
                 var a = p.audios[i], b = a
@@ -470,8 +594,12 @@ enum Panel: Hashable {
                 guard var c = p.overlays.first(where: { $0.id == i }) else { return }
                 c.id = id; c.lane = free(p, c.start, c.duration, p.overlays.map { ($0.lane, $0.start, $0.duration) }); p.overlays.append(c)
             case .text(let i):
-                guard var c = p.texts.first(where: { $0.id == i }) else { return }
-                c.id = id; c.transform.y += 0.06; c.lane = free(p, c.start, c.duration, p.texts.map { ($0.lane, $0.start, $0.duration) }); p.texts.append(c)
+                guard let first = p.texts.first(where: { $0.id == i }) else { return }
+                let group = first.group.map { _ in UUID() }
+                for var c in p.texts where c.id == i || (first.group != nil && c.group == first.group) {
+                    c.id = c.id == i ? id : UUID(); c.group = group; c.transform.y += 0.06
+                    c.lane = free(p, c.start, c.duration, p.texts.map { ($0.lane, $0.start, $0.duration) }); p.texts.append(c)
+                }
             case .audio(let i):
                 guard var c = p.audios.first(where: { $0.id == i }) else { return }
                 c.id = id; c.lane = free(p, c.start, c.duration, p.audios.map { ($0.lane, $0.start, $0.duration) }); p.audios.append(c)
@@ -604,7 +732,7 @@ enum Panel: Hashable {
 
     /// Beat positions on the timeline, for snapping.
     var beats: [Double] {
-        project.audios.flatMap { a in a.beats.compactMap { b in
+        outline.audios.flatMap { a in a.beats.compactMap { b in
             b >= a.sourceStart && b <= a.sourceStart + a.sourceDuration ? a.start + (b - a.sourceStart) / a.speed : nil
         } }
     }
@@ -699,7 +827,7 @@ enum Panel: Hashable {
         pause()
         busy = Busy(title: title)
         work = Task {
-            do { try await job() } catch is CancellationError {} catch { alert = error.localizedDescription }
+            do { try await job() } catch is CancellationError {} catch { alert = EngineError.plain(error) }
             busy = nil
         }
     }

@@ -5,7 +5,7 @@ import Foundation
 nonisolated enum AudioLab {
     // MARK: Analysis
 
-    static func samples(_ url: URL, rate: Double) async throws -> [Float] {
+    @concurrent static func samples(_ url: URL, rate: Double) async throws -> [Float] {
         let asset = AVURLAsset(url: url)
         guard let track = try await asset.loadTracks(withMediaType: .audio).first else { throw EngineError("There's no sound here.") }
         let reader = try AVAssetReader(asset: asset)
@@ -30,7 +30,7 @@ nonisolated enum AudioLab {
     }
 
     /// Onsets where loudness jumps well above its recent average.
-    static func beats(_ url: URL) async throws -> [Double] {
+    @concurrent static func beats(_ url: URL) async throws -> [Double] {
         let rate = 11025.0, hop = 256
         let s = try await samples(url, rate: rate)
         guard s.count > hop * 50 else { return [] }
@@ -53,7 +53,7 @@ nonisolated enum AudioLab {
     }
 
     /// Quiet stretches longer than `minimum`, with a little room kept on each side.
-    static func silences(_ url: URL, minimum: Double = 0.55) async throws -> [Range<Double>] {
+    @concurrent static func silences(_ url: URL, minimum: Double = 0.55) async throws -> [Range<Double>] {
         let p = peaks(try await samples(url, rate: 8000), per: 400) // 50 ms windows
         guard let top = p.max(), top > 0.01 else { return [] }
         let floor = max(top * 0.06, 0.006)
@@ -72,7 +72,7 @@ nonisolated enum AudioLab {
 
     static let voices = ["Clear voice", "Deep", "Chipmunk", "Robot", "Radio", "Cave", "Hall", "Monster", "Whisper room", "Megaphone"]
 
-    static func process(_ file: String, voice: String, in folder: URL, name: String) async throws -> MediaRef {
+    @concurrent static func process(_ file: String, voice: String, in folder: URL, name: String) async throws -> MediaRef {
         // AVAudioFile can't open every container, so normalise to m4a first.
         let source = try await MediaKit.extractAudio(file, in: folder, name: name)
         let input = folder.appendingPathComponent(source.file)
@@ -173,12 +173,56 @@ nonisolated enum AudioLab {
 
     // MARK: Built-in sounds, synthesised so there is nothing to license
 
-    static let sounds = ["Whoosh", "Pop", "Click", "Ding", "Riser", "Boom", "Glitch", "Shutter", "Heartbeat", "Kick beat", "Lo-fi loop"]
+    static let sounds = ["Whoosh", "Pop", "Click", "Ding", "Riser", "Boom", "Glitch", "Shutter", "Heartbeat", "Kick beat", "Lo-fi loop"] + loops.map(\.name)
 
-    static func synth(_ name: String, in folder: URL) async throws -> MediaRef {
+    /// Generated music beds. Every note is synthesised here, so there is nothing to license.
+    struct Loop: Sendable { var name: String; var bpm: Double; var kick: String; var snare: String; var hat: String; var bass: Double; var pad: Double; var pluck: Double; var minor = false }
+    static let loops: [Loop] = [
+        Loop(name: "House", bpm: 124, kick: "x...x...x...x...", snare: "....x.......x...", hat: "..x...x...x...x.", bass: 0.22, pad: 0.07, pluck: 0),
+        Loop(name: "Trap", bpm: 140, kick: "x.....x...x.....", snare: "........x.......", hat: "x.x.x.xxx.x.xxx.", bass: 0.34, pad: 0.04, pluck: 0.05, minor: true),
+        Loop(name: "Synthwave", bpm: 104, kick: "x...x...x...x...", snare: "....x.......x...", hat: "x.x.x.x.x.x.x.x.", bass: 0.26, pad: 0.1, pluck: 0.06, minor: true),
+        Loop(name: "Ambient", bpm: 70, kick: "", snare: "", hat: "", bass: 0.08, pad: 0.16, pluck: 0.06),
+        Loop(name: "Upbeat promo", bpm: 116, kick: "x...x...x...x...", snare: "....x.......x...", hat: "x.x.x.x.x.x.x.x.", bass: 0.15, pad: 0.05, pluck: 0.14),
+        Loop(name: "Funk", bpm: 106, kick: "x..x..x...x.....", snare: "....x.......x..x", hat: "xxxxxxxxxxxxxxxx", bass: 0.3, pad: 0.03, pluck: 0.08),
+        Loop(name: "Drum & bass", bpm: 172, kick: "x.........x.....", snare: "....x.......x...", hat: "x.x.x.x.x.x.x.x.", bass: 0.3, pad: 0.06, pluck: 0, minor: true),
+        Loop(name: "Music box", bpm: 88, kick: "", snare: "", hat: "", bass: 0, pad: 0.05, pluck: 0.24),
+        Loop(name: "Cinematic pulse", bpm: 90, kick: "x.......x.......", snare: "", hat: "", bass: 0.26, pad: 0.13, pluck: 0.05, minor: true),
+    ]
+
+    private static func music(_ l: Loop, _ t: Double, noise: Double) -> Double {
+        let step = 15 / l.bpm, at = t / step, now = Int(at), into = (at - Double(now)) * step
+        func hit(_ p: String) -> Double? {
+            guard !p.isEmpty else { return nil }
+            let c = Array(p.utf8)
+            for back in 0..<6 where now - back >= 0 { if c[(now - back) % 16] == 120 { return into + Double(back) * step } }
+            return nil
+        }
+        func saw(_ f: Double) -> Double { let x = f * t; return 2 * (x - x.rounded()) }
+        let roots: [Double] = l.minor ? [110, 87.3, 130.8, 98] : [130.8, 98, 110, 87.3], thirds: [Double] = l.minor ? [1.2, 1.25, 1.25, 1.25] : [1.25, 1.25, 1.2, 1.25]
+        let bar = (now / 16) % 4, root = roots[bar], third = thirds[bar], inBar = Double(now % 16) * step + into
+        var v = 0.0
+        if let k = hit(l.kick) { v += sin(2 * .pi * (48 * k + 9 * (1 - exp(-k * 28)))) * exp(-k * 8) * 0.75 }
+        if let s = hit(l.snare) { v += (noise * 0.6 + sin(2 * .pi * 190 * s) * 0.4) * exp(-s * 20) * 0.4 }
+        if let h = hit(l.hat) { v += noise * exp(-h * 70) * 0.13 }
+        if l.bass > 0 { let b = Double(now % 2) * step + into; v += (sin(2 * .pi * root / 2 * t) + 0.25 * saw(root / 2)) * l.bass * exp(-b * 3) }
+        if l.pad > 0 {
+            var c = 0.0
+            for m in [1, third, 1.5, 2] { c += sin(2 * .pi * root * 2 * m * t) + 0.35 * sin(2 * .pi * root * 2.006 * m * t) }
+            v += c * l.pad * 0.4 * min(inBar * 4, 1) * min((16 * step - inBar) * 8, 1)
+        }
+        if l.pluck > 0 {
+            let tune: [Double] = [1, 1.5, 2, third * 2, 3, 2, 1.5, third * 2], n = tune[(now / 2 + bar * 3) % 8], p = Double(now % 2) * step + into, f = root * 4 * n
+            v += (sin(2 * .pi * f * t) + 0.3 * sin(4 * .pi * f * t)) * l.pluck * exp(-p * 9) * min(p * 400, 1)
+        }
+        return v
+    }
+
+    @concurrent static func synth(_ name: String, in folder: URL) async throws -> MediaRef {
         let rate = 44100.0
         let lengths: [String: Double] = ["Whoosh": 0.7, "Pop": 0.15, "Click": 0.06, "Ding": 1.4, "Riser": 2.5, "Boom": 1.8, "Glitch": 0.5, "Shutter": 0.25, "Heartbeat": 1.0, "Kick beat": 8.0, "Lo-fi loop": 16.0]
-        let length: Double = lengths[name] ?? 1
+        let loop = loops.first { $0.name == name }
+        // Four bars, so the loop repeats cleanly.
+        let length: Double = loop.map { 960 / $0.bpm } ?? lengths[name] ?? 1
         var low = 0.0, phase = 0.0, seed: UInt64 = 88172645463325252
         func rnd() -> Double { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return Double(seed % 20001) / 10000 - 1 }
         func tone(_ f: Double, _ t: Double) -> Double { sin(2 * .pi * f * t) }
@@ -192,6 +236,11 @@ nonisolated enum AudioLab {
         for i in 0..<count {
             let t = Double(i) / rate, x = t / length
             var v: Double
+            if let loop {
+                let s = music(loop, t, noise: rnd())
+                buffer.floatChannelData![0][i] = Float(min(max(s, -1), 1)) * 0.85
+                continue
+            }
             switch name {
             case "Whoosh":
                 let swell: Double = pow(sin(x * .pi), 2)

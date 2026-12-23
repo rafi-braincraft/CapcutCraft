@@ -100,16 +100,24 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
         return up.transformed(by: CGAffineTransform(scaleX: 1, y: -1)).moved(-e.minX, e.maxY)
     }
 
+    /// Gives back memory once nothing is being edited.
+    static func forget() {
+        stills.removeAllObjects()
+        masks.removeAllObjects()
+        TextRenderer.forget()
+        context.clearCaches()
+    }
+
     static func still(_ file: String, in folder: URL) -> CIImage? {
         let url = folder.appendingPathComponent(file), key = url.path as NSString
         if let hit = stills.object(forKey: key) { return hit }
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil), let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
               let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [
                 kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 4096, kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
+                kCGImageSourceThumbnailMaxPixelSize: MediaRef.mostPixels(p[kCGImagePropertyPixelWidth] as? Double ?? 1, p[kCGImagePropertyPixelHeight] as? Double ?? 1), kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else { return nil }
         let image = CIImage(cgImage: cg)
-        stills.countLimit = 12
-        stills.setObject(image, forKey: key)
+        stills.totalCostLimit = 350_000_000
+        stills.setObject(image, forKey: key, cost: cg.width * cg.height * 4)
         return image
     }
 
@@ -129,7 +137,7 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
         if clip.flipH || clip.flipV { i = i.turned(sx: clip.flipH ? -1 : 1, sy: clip.flipV ? -1 : 1, about: box.mid) }
         if let key = clip.chroma { i = ColorEngine.chroma(i, key) }
         let backdrop = i
-        if clip.cutout { i = person.cut(i, still: clip.isImage ? "\(clip.media.file)\(clip.crop)\(fit)\(clip.flipH)\(clip.flipV)" : nil) }
+        if clip.cutout { i = person.cut(i, still: clip.isImage ? "\(clip.media.file)\(clip.crop)\(fit)\(clip.flipH)\(clip.flipV)" : nil, object: clip.cutoutObject == true) }
         i = ColorEngine.adjust(i, clip.adjust, time: t)
         i = ColorEngine.look(i, clip.look, clip.lookAmount)
         if clip.mask.shape != .none { i = masked(i, clip.mask, box) }
@@ -217,14 +225,38 @@ nonisolated final class PersonCutout: @unchecked Sendable {
     private let sequence = VNSequenceRequestHandler()
     private let stills = NSCache<NSString, CIImage>()
 
-    func cut(_ image: CIImage, still key: String?) -> CIImage {
+    func cut(_ image: CIImage, still key: String?, object: Bool = false) -> CIImage {
         let mask: CIImage
         if let key, let hit = stills.object(forKey: key as NSString) { mask = hit } else {
-            guard let m = key == nil ? person(image) : (subject(image) ?? person(image)) else { return image }
+            guard let m = key == nil && !object ? person(image) : (subject(image) ?? person(image)) else { return image }
             mask = m
             if let key { stills.setObject(m, forKey: key as NSString) }
         }
         return image.apply("CIBlendWithMask", ["inputBackgroundImage": CIImage.empty(), "inputMaskImage": mask])
+    }
+
+    /// Decides once per clip what to keep, so preview and export always agree.
+    /// False is a person, true is another object, nil means nothing stands out.
+    static func find(in frames: [CGImage]) async -> Bool? {
+        await Task.detached {
+            let cutter = PersonCutout(), images = frames.map { CIImage(cgImage: $0) }
+            if images.contains(where: { cutter.shows($0) }) { return false }
+            return images.contains { cutter.subject($0) != nil } ? true : nil
+        }.value
+    }
+
+    /// Whether a person covers a visible part of the picture.
+    private func shows(_ image: CIImage) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard (try? sequence.perform([video], on: image)) != nil, let b = video.results?.first?.pixelBuffer else { return false }
+        CVPixelBufferLockBaseAddress(b, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(b, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(b)?.assumingMemoryBound(to: UInt8.self) else { return false }
+        let w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b), row = CVPixelBufferGetBytesPerRow(b)
+        var seen = 0
+        for y in 0..<h { for x in 0..<w where base[y * row + x] > 160 { seen += 1 } }
+        return Double(seen) > Double(w * h) * 0.01
     }
 
     private func fit(_ buffer: CVPixelBuffer, to e: CGRect) -> CIImage {
