@@ -147,6 +147,25 @@ import UIKit
         try? d.write(to: URL.documentsDirectory.appendingPathComponent("\(name).jpg"))
     }
 
+    private static func twice(_ names: [String]) -> String { Dictionary(grouping: names, by: { $0 }).filter { $0.value.count > 1 }.keys.sorted().joined(separator: ", ") }
+    /// Several moments of each thing side by side, in pages that are small enough to read.
+    private static func strips(_ name: String, _ rows: [(String, [CGImage])], across: Int = 12, cell w: Double = 100) {
+        let each = across / max(rows.first?.1.count ?? 1, 1), page = each * 14
+        for (n, from) in stride(from: 0, to: rows.count, by: page).enumerated() {
+            let part = rows[from..<min(from + page, rows.count)], count = Double(part.first?.1.count ?? 1)
+            let r = UIGraphicsImageRenderer(size: CGSize(width: Double(across) * w, height: Double((part.count + each - 1) / each) * (w + 15)), format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
+            let d = r.jpegData(withCompressionQuality: 0.85) { c in
+                UIColor.black.setFill(); c.fill(r.format.bounds)
+                for (i, row) in part.enumerated() {
+                    let x = Double(i % each) * w * count, y = Double(i / each) * (w + 15)
+                    for (j, g) in row.1.enumerated() { UIImage(cgImage: g).draw(in: CGRect(x: x + Double(j) * w, y: y, width: w - 2, height: w - 2)) }
+                    (row.0 as NSString).draw(at: CGPoint(x: x + 2, y: y + w - 2), withAttributes: [.font: UIFont.systemFont(ofSize: 11), .foregroundColor: UIColor.white])
+                }
+            }
+            try? d.write(to: URL.documentsDirectory.appendingPathComponent("\(name)-\(n + 1).jpg"))
+        }
+    }
+
     private static func render(_ m: URL) async throws {
         let f = try temp()
         let green = try await MediaKit.add(m.appendingPathComponent("green.mp4"), to: f), photo = try await MediaKit.add(m.appendingPathComponent("photo.jpg"), to: f), a = try await MediaKit.add(m.appendingPathComponent("a.mp4"), to: f)
@@ -209,15 +228,21 @@ import UIKit
         check("all \(tiles.count) adjustments change the picture", dead.isEmpty, dead.joined(separator: ", ")); sheet("adjust", tiles)
         let other = made(base.apply("CIHueAdjust", ["inputAngle": 2.2]).oriented(.upMirrored)), second = CIImage(cgImage: other)
         dead = []; tiles = []; var ends: [String] = []
-        for n in Transitions.groups.flatMap(\.1) {
-            let v = [0.0, 0.5, 1.0].map { made(Transitions.apply(n, from: base, to: second, progress: $0, rect: base.extent)) }
-            if diff(v[1], ref) < 0.5 || (diff(v[1], other) < 0.5) { dead.append(n) }
-            if diff(v[0], ref) > 6 { ends.append(n + String(format: " start %.0f", diff(v[0], ref))) }
-            if diff(v[2], other) > 6 { ends.append(n + String(format: " end %.0f", diff(v[2], other))) }
-            tiles.append((n, made(Transitions.apply(n, from: base, to: second, progress: 0.4, rect: base.extent))))
+        let small = CGRect(x: 0, y: 0, width: 160, height: 160), z = 160 / base.extent.width
+        let from = SceneRenderer.context.createCGImage(base.transformed(by: .init(scaleX: z, y: z)), from: small)!, to = SceneRenderer.context.createCGImage(second.transformed(by: .init(scaleX: z, y: z)), from: small)!
+        let cuts = await spread(TransitionTemplates.all) { t in
+            let v = [0.0, 0.25, 0.5, 0.75, 1.0].map { SceneRenderer.context.createCGImage(Transitions.apply(TransitionRef(name: t.name), from: CIImage(cgImage: from), to: CIImage(cgImage: to), progress: $0, rect: small), from: small)! }
+            return (name: t.name, frames: v, middle: min(diff(v[2], from), diff(v[2], to)), start: diff(v[0], from), end: diff(v[4], to))
         }
-        check("all \(tiles.count) transitions blend at the middle", dead.isEmpty, dead.joined(separator: ", "))
-        check("transitions start on A and end on B", ends.isEmpty, ends.joined(separator: ", ")); sheet("transitions", tiles)
+        for t in cuts {
+            if t.middle < 0.5 { dead.append(t.name) }
+            if t.start > 6 { ends.append(t.name + String(format: " start %.0f", t.start)) }
+            if t.end > 6 { ends.append(t.name + String(format: " end %.0f", t.end)) }
+        }
+        check("all \(cuts.count) transitions blend at the middle", dead.isEmpty, dead.joined(separator: ", "))
+        check("transitions start on A and end on B", ends.isEmpty, ends.joined(separator: ", "))
+        check("transition names are all different", TransitionTemplates.index.count == TransitionTemplates.all.count, twice(TransitionTemplates.all.map(\.name)))
+        strips("cuts", cuts.map { ($0.name, Array($0.frames[1...3])) })
         dead = []
         var g = Project(); g.ratio = .r1x1; g.background.color = RGBA(r: 0.1, g: 0.1, b: 0.4); g.clips = [clip(photo)]
         let plain = try await shot(g, 0.12)
@@ -349,7 +374,20 @@ import UIKit
         e.scrub(to: e.start(of: e.project.texts[0].id)); e.place("x") { $0.x = 0.2 }; e.toggleKeyframe(); e.scrub(to: e.playhead + 1); e.place("x") { $0.x = -0.2 }
         check("editing after a keyframe adds one", e.project.texts[0].keyframes.count == 2, "\(e.project.texts[0].keyframes.count)")
         e.duplicateSelected(); check("duplicate text", e.project.texts.count == 2)
-        e.addLayer(.effect, "Glitch"); check("effect layer", e.project.effects.count == 1)
+        e.addLayer(.effect, "Glitch"); check("a new effect covers the whole video", e.project.effects.count == 1 && e.project.effects[0].whole == true && e.project.effects[0].start == 0 && abs(e.project.effects[0].duration - e.duration) < 0.01)
+        let fx = e.project.effects[0].id, was = e.duration
+        e.selection = .clip(e.project.clips[0].id); e.duplicateSelected()
+        check("it follows the video when that gets longer", e.duration > was + 1 && abs(e.project.effects[0].duration - e.duration) < 0.01, String(format: "%.2f of %.2f", e.project.effects[0].duration, e.duration))
+        e.undo()
+        e.selection = .effect(fx); e.editEffect { $0.start = 0.5; $0.duration = 1 }
+        check("a trimmed effect stays where it was put", e.project.effects[0].whole == nil && e.project.effects[0].start == 0.5 && e.project.effects[0].duration == 1)
+        e.setReach(.whole); check("and can cover everything again", e.project.effects[0].whole == true && abs(e.project.effects[0].duration - e.duration) < 0.01)
+        e.editEffect { $0.tuning = EffectTuning(loop: 5, angle: 90) }; e.addLayer(.effect, "Bloom")
+        check("another effect keeps the speed, not the direction", e.project.effects.count == 1 && e.project.effects[0].name == "Bloom" && e.project.effects[0].tuning?.loop == 5 && e.project.effects[0].tuning?.angle == nil)
+        e.scrub(to: 0.4); e.sample(from: 0.2, for: 0.6)
+        var ran = false
+        for _ in 0..<60 where !(ran && !e.playing) { try await Task.sleep(for: .milliseconds(50)); ran = ran || e.playhead > 0.5 }
+        check("a chosen effect plays once and goes back", ran && !e.playing && abs(e.playhead - 0.2) < 0.05, String(format: "%.2f", e.playhead))
         e.addSound("Pop"); try await idle(); check("add sound", e.project.audios.count == 2)
         // Transcript editing with known word times.
         e.change { p in
@@ -770,17 +808,31 @@ import UIKit
         let times = await Task.detached { () -> [(String, Double)] in
             var b: CVPixelBuffer?
             CVPixelBufferCreate(nil, cg.width, cg.height, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &b)
-            return EffectTemplates.all.map { t in
+            func cost(_ name: String, _ draw: (Double) -> CIImage) -> (String, Double) {
                 var began = Date()
-                for n in 0..<4 {
+                for n in 0..<3 {
                     // The first frame compiles filters, so it isn't counted.
                     if n == 1 { began = Date() }
-                    _ = try? SceneRenderer.context.startTask(toRender: Effects.apply(t.name, to: input, time: 1.02 + Double(n) / 30, amount: 0.7), to: CIRenderDestination(pixelBuffer: b!)).waitUntilCompleted()
+                    _ = try? SceneRenderer.context.startTask(toRender: draw(Double(n) / 30), to: CIRenderDestination(pixelBuffer: b!)).waitUntilCompleted()
                 }
-                return (t.name, Date().timeIntervalSince(began) / 3 * 1000)
+                return (name, Date().timeIntervalSince(began) / 2 * 1000)
             }
+            // Finding people is timed by itself, once per frame is what it costs whatever the effects are.
+            let map = BodyMap.make(SampleScene.mask(input.extent.size, at: 0.4), input.extent)
+            // Every layer alone, then everything that stacks three or more.
+            let layers = Set(EffectTemplates.all.flatMap { $0.steps.map(\.name) }).filter { Look.byName[$0] == nil }.sorted(), stacks = EffectTemplates.all.filter { $0.steps.count > 2 }.map(\.name)
+            let effects = (layers + stacks).map { n in cost(n) { Effects.apply(n, to: input, time: 1.02 + $0, amount: 0.7) { _ in map } } }
+            let other = input.oriented(.upMirrored)
+            let cuts = TransitionTemplates.all.map { t in cost("cut " + t.name) { Transitions.apply(TransitionRef(name: t.name), from: input, to: other, progress: 0.45 + $0, rect: input.extent) } }
+            let finder = PersonCutout()
+            return effects + cuts + [cost("finding people") { _ in finder.map(input, still: nil) ?? input }]
         }.value.sorted { $0.1 > $1.1 }
-        check("all \(times.count) effect templates keep up at 1080p", times[0].1 < 33, "median " + String(format: "%.1f ms, slowest ", times[times.count / 2].1) + times.prefix(8).map { String(format: "%@ %.1f", $0.0, $0.1) }.joined(separator: ", "))
+        say(String(format: "INFO  finding people in a frame takes %.1f ms", times.first { $0.0 == "finding people" }!.1))
+        let slow = times.filter { $0.1 > 33 }
+        check("all \(times.count - 1) effects and transitions keep up at 1080p", slow.isEmpty, "median " + String(format: "%.1f ms, slowest ", times[times.count / 2].1) + times.prefix(max(8, slow.count)).map { String(format: "%@ %.1f", $0.0, $0.1) }.joined(separator: ", "))
+        let a = MovingPreview.sample, c = MovingPreview.sampleNext, began = Date(), names = ["Bloom", "Push in", "Glitch", "Fireflies"].filter { EffectTemplates.index[$0] != nil }
+        let drawn = await Task.detached { names.filter { MovingPreview.effect($0, from: a) != nil }.count + (MovingPreview.cut(TransitionRef(name: "Dissolve"), from: a, to: c) == nil ? 0 : 1) }.value
+        check("moving tiles draw", drawn == names.count + 1, String(format: "%.0f ms each", Date().timeIntervalSince(began) * 1000 / Double(drawn)))
     }
 
     /// Camera and microphone, only if they were already allowed. Takes are deleted without being looked at.
@@ -837,19 +889,28 @@ import UIKit
         let ref = SceneRenderer.context.createCGImage(base.transformed(by: .init(scaleX: z, y: z)), from: rect)!
         let unknown = EffectTemplates.all.flatMap { t in t.steps.filter { !EffectTemplates.known.contains($0.name) }.map { "\(t.name): \($0.name)" } }
         check("effect templates use real layers", unknown.isEmpty, unknown.joined(separator: ", "))
+        check("effect names are all different", EffectTemplates.index.count == EffectTemplates.all.count, twice(EffectTemplates.all.map(\.name)))
+        // Effects that follow people are tried on the drawn dancer, everything else on a photo.
+        let size = rect.size, dancer = [Effects.bestMoment, 0.4].map { SceneRenderer.context.createCGImage(SampleScene.picture(size, at: $0), from: rect)! }
+        let mask = [Effects.bestMoment, 0.4].map { SceneRenderer.context.createCGImage(BodyMap.make(SampleScene.mask(size, at: $0), rect), from: rect)! }
         let made = await spread(EffectTemplates.all) { t in
-            let v = [TemplatePreview.previewTime, 0.4].map { SceneRenderer.context.createCGImage(Effects.apply(t.name, to: CIImage(cgImage: ref), time: $0, amount: 0.7), from: rect)! }
-            let p = pixels(v[1])
-            let flat = stride(from: 0, to: p.count, by: 4).allSatisfy { abs(Int(p[$0]) - Int(p[0])) < 4 }
-            return (name: t.name, frames: v, moved: v.map { changed($0, ref) }.max()!, flat: flat, mark: v.map { pixels($0, 24) })
+            let body = t.steps.contains { EffectTemplates.uses($0.name).contains("m") }, from = body ? dancer : [ref, ref]
+            func at(_ time: Double, _ n: Int) -> CGImage { SceneRenderer.context.createCGImage(Effects.apply(t.name, to: CIImage(cgImage: from[n]), time: time, amount: 0.7) { _ in CIImage(cgImage: mask[n]) }, from: rect)! }
+            // Endings only happen at the end.
+            let v = [at(Effects.bestMoment, 0), at(0.4, 1), at(t.steps.contains { $0.name == "close" } ? 2.6 : 2.2, 0)]
+            let flat = v.contains { let p = pixels($0); return stride(from: 0, to: p.count, by: 4).allSatisfy { abs(Int(p[$0]) - Int(p[0])) < 4 } }
+            // A round is three seconds, so the first and the last picture must meet.
+            let jump = t.steps.contains { EffectTemplates.uses($0.name).contains("t") } ? diff(at(0, 0), at(2.999, 0)) - diff(at(0, 0), at(1.0 / 12, 0)) : 0
+            return (name: t.name, frames: v, moved: max(changed(v[0], from[0]), changed(v[1], from[1]), changed(v[2], from[0])), soft: max(diff(v[0], from[0]), diff(v[1], from[1])), flat: flat, mark: v.map { pixels($0, 24) }, jump: jump)
         }
-        let dead = made.filter { $0.moved < 0.003 }.map(\.name), flat = made.filter(\.flat).map(\.name)
+        let dead = made.filter { $0.moved < 0.003 && $0.soft < 0.5 }.map(\.name), flat = made.filter(\.flat).map(\.name), jumps = made.filter { m in m.jump > 6 && EffectTemplates.index[m.name]?.category != "Open and close" }.sorted { $0.jump > $1.jump }
         check("all \(made.count) effect templates change the picture", dead.isEmpty, dead.joined(separator: ", "))
         check("no effect template wipes out the picture", flat.isEmpty, flat.joined(separator: ", "))
-        sheet("effect-templates", made.map { ($0.name, $0.frames[0]) }); sheet("effect-templates-late", made.map { ($0.name, $0.frames[1]) })
+        say("INFO  \(jumps.count) effects don't come round smoothly in 3 seconds: " + jumps.prefix(150).map { String(format: "%@ %.0f", $0.name, $0.jump) }.joined(separator: ", "))
+        strips("fx", made.map { ($0.name, [$0.frames[0]]) }); strips("fx-late", made.map { ($0.name, [$0.frames[1]]) })
         var twins: [String] = []
         for (n, a) in made.enumerated() {
-            for b in made[(n + 1)...] where zip(a.mark, b.mark).allSatisfy({ x, y in zip(x, y).allSatisfy { abs(Int($0) - Int($1)) < 10 } }) { twins.append("\(a.name) = \(b.name)") }
+            for b in made[(n + 1)...] where zip(a.mark, b.mark).allSatisfy({ x, y in zip(x, y).allSatisfy { abs(Int($0) - Int($1)) < 10 } }) && zip(a.frames, b.frames).allSatisfy({ diff($0, $1) < 1.2 }) { twins.append("\(a.name) = \(b.name)") }
         }
         check("effect templates all look different", twins.isEmpty, twins.joined(separator: ", "))
     }

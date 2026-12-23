@@ -67,7 +67,7 @@ nonisolated struct EditStyle: Identifiable, Sendable {
             p.clips.append(c)
         }
         let total = p.duration
-        if let effect { p.effects = [EffectItem(name: effect, start: 0, duration: total, amount: effectAmount)] }
+        if let effect { p.effects = [EffectItem(name: effect, start: 0, duration: total, amount: effectAmount, whole: true)] }
         if let design, let d = TextTemplates.named(design) {
             p.texts = d.items(in: p, at: 0.1, length: min(3.5, total - 0.1), main: text.isEmpty ? words : text)
         } else if !text.isEmpty {

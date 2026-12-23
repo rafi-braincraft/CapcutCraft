@@ -262,6 +262,34 @@ nonisolated struct SpeedCurve: Codable, Hashable, Sendable {
 nonisolated struct TransitionRef: Codable, Hashable, Sendable {
     var name: String
     var duration = 0.6
+    // Optional so older projects still open. Nil is the transition's own setting.
+    var amount: Double?
+    /// Degrees, anticlockwise from the right.
+    var angle: Double?
+    var color: RGBA?, second: RGBA?
+    /// Someone's own mix: the move first, then what is laid over the cut.
+    var layers: [EffectLayer]?
+}
+
+/// One part of someone's own mix.
+nonisolated struct EffectLayer: Codable, Hashable, Sendable {
+    var name: String
+    var amount = 0.7
+}
+
+/// Everything about an effect that can be changed besides its strength. Nil is the effect's own setting.
+nonisolated struct EffectTuning: Codable, Hashable, Sendable {
+    /// Seconds until the motion comes round again.
+    var loop = 3.0
+    /// Makes the move once over the whole length instead of repeating it.
+    var once = false
+    /// Degrees, anticlockwise from the right.
+    var angle: Double?
+    /// Where the effect is centred: across and down from the middle, as fractions of the canvas.
+    var point: [Double]?
+    var size: Double?
+    var color: RGBA?, second: RGBA?
+    var layers: [EffectLayer]?
 }
 
 nonisolated struct Clip: Codable, Hashable, Sendable, Identifiable, Placeable {
@@ -433,6 +461,10 @@ nonisolated struct EffectItem: Codable, Hashable, Sendable, Identifiable {
     var amount = 0.7
     var lane = 0
     var adjust = Adjustments()
+    // Optional so older projects still open.
+    var tuning: EffectTuning?
+    /// Covers the whole project, however long it gets.
+    var whole: Bool?
     var end: Double { start + duration }
 }
 
@@ -531,7 +563,7 @@ nonisolated struct Project: Codable, Hashable, Sendable, Identifiable {
             t.isSticker = $0.isSticker
             return t
         }
-        p.effects = effects.map { EffectItem(id: $0.id, kind: $0.kind, name: $0.name, start: $0.start, duration: $0.duration, lane: $0.lane) }
+        p.effects = effects.map { EffectItem(id: $0.id, kind: $0.kind, name: $0.name, start: $0.start, duration: $0.duration, lane: $0.lane, whole: $0.whole) }
         return p
     }
 
@@ -594,7 +626,7 @@ nonisolated struct Project: Codable, Hashable, Sendable, Identifiable {
             return left > 0.08 ? (min(start, a), left) : nil
         }
         texts = texts.compactMap { i in shift(i.start, i.duration).map { var n = i; n.start = $0.start; n.duration = $0.length; return n } }
-        effects = effects.compactMap { i in shift(i.start, i.duration).map { var n = i; n.start = $0.start; n.duration = $0.length; return n } }
+        effects = effects.compactMap { i in i.whole == true ? i : shift(i.start, i.duration).map { var n = i; n.start = $0.start; n.duration = $0.length; return n } }
         overlays = overlays.compactMap { i in
             shift(i.start, i.duration).map { r in
                 var n = i.start >= a && i.start < b ? i.sliced(from: b - i.start, to: i.duration) : i.sliced(from: 0, to: min(r.length, i.duration))

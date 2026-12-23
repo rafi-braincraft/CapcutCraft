@@ -11,6 +11,8 @@ enum Selection: Hashable {
 }
 
 enum Panel: Hashable {
+    /// Lists of moving pictures take more room, and the timeline makes way so the preview stays large.
+    var isLibrary: Bool { switch self { case .effects, .transition: true; default: false } }
     case canvas, background, effects, looks, adjust, hsl, curves, text, textStyle, stickers, captions, transcript, speech, sounds, designs
     case speed, volume, animate, mask, blend, chroma, crop, transform, keyframes, voice, transition(UUID), layer
 }
@@ -29,6 +31,8 @@ enum Panel: Hashable {
     var panel: Panel?
     private(set) var busy: Busy?
     var alert: String?
+    /// The group of effects that was open last.
+    var lastEffects = "Camera"
     private(set) var undoStack: [Project] = []
     private(set) var redoStack: [Project] = []
     let player = AVPlayer()
@@ -58,6 +62,7 @@ enum Panel: Hashable {
     @ObservationIgnored private var seekTarget: Double?
     @ObservationIgnored private var seekingNow = false
     @ObservationIgnored private var presses = 0
+    @ObservationIgnored private var part: (start: Double, end: Double)?
     /// While a finger is trimming, the timeline updates but playback is rebuilt only on release.
     @ObservationIgnored var holdRefresh = false { didSet { if oldValue && !holdRefresh { refresh() } } }
 
@@ -94,6 +99,8 @@ enum Panel: Hashable {
         player.replaceCurrentItem(with: nil)
         try? store.save(project)
         let p = project
+        takes.removeAll()
+        MovingPreview.forget()
         ProjectStore.clean(p)
         Task { await ProjectStore.makeCover(p); store.reload(); SceneRenderer.forget() }
     }
@@ -105,6 +112,7 @@ enum Panel: Hashable {
         var next = project
         edit(&next)
         keepTogether(&next)
+        stretch(&next)
         guard next != project else { return }
         let now = Date()
         if key == nil || lastEdit?.key != key || now.timeIntervalSince(lastEdit!.at) > 1 {
@@ -130,6 +138,18 @@ enum Panel: Hashable {
                 p.texts[i].start = max(0, min(p.texts[i].start + from, end - 0.1))
                 p.texts[i].duration = max(end - p.texts[i].start, 0.1)
             }
+        }
+    }
+
+    /// Effects over the whole video follow its length, until someone trims or moves them.
+    private func stretch(_ p: inout Project) {
+        guard p.effects.contains(where: { $0.whole == true }) else { return }
+        let length = max(p.duration, 0.1)
+        for i in p.effects.indices where p.effects[i].whole == true {
+            let e = p.effects[i]
+            if let old = project.effects.first(where: { $0.id == e.id }), old.whole == true, old.start != e.start || old.duration != e.duration { p.effects[i].whole = nil; continue }
+            p.effects[i].start = 0
+            p.effects[i].duration = length
         }
     }
 
@@ -241,6 +261,14 @@ enum Panel: Hashable {
     }
 
     func togglePlay() { playing ? pause() : play() }
+    /// Plays a short part once, then goes back to where it began. Used to show what was just chosen.
+    func sample(from start: Double, for length: Double) {
+        guard !isPhoto, duration > 0 else { return }
+        let a = min(max(start, 0), max(duration - 0.2, 0))
+        playhead = a
+        play()
+        part = (a, min(a + length, duration))
+    }
     func pause() {
         player.pause()
         guard playing else { return }
@@ -250,6 +278,7 @@ enum Panel: Hashable {
     }
     func play() {
         guard duration > 0 else { return }
+        part = nil
         if playhead >= duration - 0.05 { playhead = 0 }
         playing = true
         presses += 1
@@ -281,6 +310,7 @@ enum Panel: Hashable {
             guard !swapping else { return true }
             let t = min(max(player.currentTime().seconds, 0), duration)
             if t != playhead { playhead = t }
+            if let part, t >= part.end - 0.03 { scrub(to: part.start); return false }
             if player.rate == 0, playhead >= duration - 0.06 { playing = false; return false }
             return true
         }
@@ -289,6 +319,7 @@ enum Panel: Hashable {
     /// Only the newest position is decoded, so scrubbing stays responsive on long clips.
     func scrub(to t: Double) {
         if playing { pause() }
+        part = nil
         playhead = min(max(t, 0), duration)
         seekTarget = min(playhead, max(duration - 0.02, 0))
         showStill()
@@ -483,18 +514,85 @@ enum Panel: Hashable {
     func ungroup() { if let g = selectedText?.group { change { p in for i in p.texts.indices where p.texts[i].group == g { p.texts[i].group = nil } } } }
     func deleteDesign() { if let g = selectedText?.group { change { p in p.texts.removeAll { $0.group == g } } }; panel = nil }
 
-    func addLayer(_ kind: LayerKind, _ name: String) {
+    /// Swaps the selected layer, or adds one over the whole project. Its bar on the timeline can be trimmed.
+    func addLayer(_ kind: LayerKind, _ name: String, layers: [EffectLayer]? = nil) {
         if case .effect = selection, let e = selectedEffect, e.kind == kind {
-            editEffect { $0.name = name }
+            editEffect { e in
+                // Directions, colours and points were chosen for the effect that goes. Its speed stays.
+                e.tuning = e.tuning.map { EffectTuning(loop: $0.loop, layers: layers) } ?? layers.map { EffectTuning(layers: $0) }
+                e.name = name
+            }
             return
         }
-        var e = EffectItem(kind: kind, name: name, start: project.isPhoto ? 0 : playhead)
-        e.duration = project.isPhoto ? duration : min(3, max(duration - playhead, 0.5))
+        var e = EffectItem(kind: kind, name: name, start: 0, duration: duration, tuning: layers.map { EffectTuning(layers: $0) }, whole: true)
         change { p in
             e.lane = free(p, e.start, e.duration, p.effects.map { ($0.lane, $0.start, $0.duration) })
             p.effects.append(e)
         }
         selection = .effect(e.id)
+    }
+
+    enum Reach { case whole, clip, short }
+    /// How much of the video the selected layer covers.
+    func setReach(_ r: Reach) {
+        let at = min(playhead, max(duration - 0.5, 0)), under = project.placed.last { at >= $0.start - 0.001 }
+        editEffect { e in
+            e.whole = r == .whole ? true : nil
+            switch r {
+            case .whole: e.start = 0; e.duration = duration
+            case .clip: if let under { e.start = under.start; e.duration = under.duration }
+            case .short: e.start = at; e.duration = min(3, duration - at)
+            }
+        }
+    }
+
+    /// Plays one round of the selected effect in the preview.
+    func showEffect() {
+        guard let e = selectedEffect else { return }
+        let t = e.tuning ?? EffectTuning(), length = min(t.once ? e.duration : max(t.loop, 1.5), e.duration, 8)
+        // An ending is only there at the end.
+        let ends = EffectTemplates.steps(e.name, mix: t.layers).contains { $0.name == "close" }
+        sample(from: ends ? e.end - length : playhead >= e.start && playhead < e.end - 0.5 ? playhead : e.start, for: length)
+    }
+
+    // MARK: Moving previews
+
+    @ObservationIgnored private var takes: [String: Task<MovingPreview.Source, Never>] = [:]
+
+    private func take(_ c: Clip, from: Double, length: Double) -> Task<MovingPreview.Source, Never> {
+        let key = "\(c.media.file)|\(c.sourceStart)|\(c.sourceDuration)|\(c.speed)|\(c.flipH)|\(c.flipV)|\(from)|\(length)"
+        if let t = takes[key] { return t }
+        if takes.count > 24 { takes.removeAll() }
+        let t = Task { [folder] in await MovingPreview.load(c, from: from, length: length, folder: folder) ?? MovingPreview.sample }
+        takes[key] = t
+        return t
+    }
+
+    /// Three seconds of the clip under the playhead, for the effect tiles.
+    func previewSource() async -> MovingPreview.Source {
+        guard let p = project.placed.last(where: { playhead >= $0.start - 0.001 }) ?? project.placed.first else { return MovingPreview.sample }
+        // Steps of two seconds, so moving the playhead a little doesn't redraw every tile.
+        let into = isPhoto ? 0 : max(min(((playhead - p.start) / 2).rounded(.down) * 2, p.duration - MovingPreview.seconds), 0)
+        return await take(p.clip, from: into, length: MovingPreview.seconds).value
+    }
+
+    /// The end of one clip and the start of the next, for the transition tiles.
+    func previewSources(cut id: UUID) async -> (MovingPreview.Source, MovingPreview.Source) {
+        let p = project.placed
+        guard let n = p.firstIndex(where: { $0.clip.id == id }), n + 1 < p.count else { return (MovingPreview.sample, MovingPreview.sampleNext) }
+        let a = take(p[n].clip, from: max(p[n].duration - MovingPreview.cutSeconds, 0), length: MovingPreview.cutSeconds), b = take(p[n + 1].clip, from: 0, length: MovingPreview.cutSeconds)
+        return (await a.value, await b.value)
+    }
+
+    /// Opens the transitions of the cut nearest the playhead.
+    func openTransitions() {
+        let cuts = project.placed.dropLast()
+        guard let near = cuts.min(by: { abs($0.end - playhead) < abs($1.end - playhead) }) else {
+            alert = "Transitions go between two clips. Add another clip, or split this one."
+            return
+        }
+        selection = nil
+        panel = .transition(near.clip.id)
     }
 
     // MARK: Clip operations
@@ -557,8 +655,8 @@ enum Panel: Hashable {
             case .effect(let id):
                 guard let i = p.effects.firstIndex(where: { $0.id == id }) else { return }
                 var b = p.effects[i]
-                b.id = UUID(); b.start = t; b.duration = p.effects[i].end - t
-                p.effects[i].duration = t - p.effects[i].start
+                b.id = UUID(); b.start = t; b.duration = p.effects[i].end - t; b.whole = nil
+                p.effects[i].duration = t - p.effects[i].start; p.effects[i].whole = nil
                 p.effects.append(b)
             default:
                 guard let hit = p.placed.last(where: { t > $0.start + 0.08 && t < $0.end - 0.08 }) else { return }

@@ -19,7 +19,7 @@ struct CanvasView: View {
     @Bindable var model: EditorModel
     @State private var base: Transform2D?
     @State private var guides: (x: Bool, y: Bool) = (false, false)
-    @State private var editingText = false
+    @State private var focusBase: [Double]?
 
     var body: some View {
         GeometryReader { geo in
@@ -32,6 +32,7 @@ struct CanvasView: View {
                 if guides.x { Rectangle().fill(Theme.accent).frame(width: 1, height: size.height) }
                 if guides.y { Rectangle().fill(Theme.accent).frame(width: size.width, height: 1) }
                 if !model.playing, let item = model.placeable, visible { outline(item, size) }
+                if model.panel == .effects, let e = model.selectedEffect, e.kind == .effect, EffectTemplates.uses(EffectTemplates.steps(e.name, mix: e.tuning?.layers)).contains("p") { focus(e, size) }
             }
             .frame(width: size.width, height: size.height)
             .probe("picture")
@@ -52,6 +53,23 @@ struct CanvasView: View {
             .onTapGesture { p in pick(p, size) }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    /// The point an effect is centred on.
+    private func focus(_ e: EffectItem, _ size: CGSize) -> some View {
+        let p = e.tuning?.point ?? [0, 0]
+        return ZStack { Circle().strokeBorder(.white, lineWidth: 2); Circle().fill(.white).frame(width: 5) }
+            .shadow(color: .black.opacity(0.6), radius: 2).frame(width: 40, height: 40).frame(width: 60, height: 60).contentShape(.circle)
+            .offset(x: p[0] * size.width, y: p[1] * size.height)
+            .highPriorityGesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { v in
+                    let from = focusBase ?? p
+                    if focusBase == nil { focusBase = p }
+                    func near(_ x: Double) -> Double { abs(x) < 0.02 ? 0 : min(max(x, -0.5), 0.5) }
+                    model.editEffect("point") { var t = $0.tuning ?? EffectTuning(); t.point = [near(from[0] + v.translation.width / size.width), near(from[1] + v.translation.height / size.height)]; $0.tuning = t }
+                }
+                .onEnded { _ in focusBase = nil })
+            .accessibilityLabel("Focus point")
     }
 
     private var visible: Bool {

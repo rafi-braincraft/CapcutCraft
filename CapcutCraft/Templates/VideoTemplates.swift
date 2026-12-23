@@ -170,10 +170,10 @@ nonisolated enum VideoTemplates {
         Gallery walk | White mats and slow pushes | 3.5 | Clean | Push left, Dissolve | Gallery | 16:9 | Ambient | Presented by | The Collection
         Memory film | Grain and warm fades | 3 2.5 | Faded 70s | Dissolve, Flash | Fogged roll | 4:3 | Lo-fi loop | Paper quote | remember this?
         Quick stack | One second per photo | 1 | Crisp | Cover, Push up | | 9:16 | House | Photo dump | quick stack
-        Split screens | Three views of each shot | 2 | Slide film | Split doors, Bars | Triple stack | 9:16 | Funk | Wide statement | THREE OF US
+        Split screens | Three views of each shot | 2 | Slide film | Split doors, Bars | Thirds | 9:16 | Funk | Wide statement | THREE OF US
         Family year | Soft colour, soft corners | 3 | Peach | Dissolve, Push left | Soft corners | 16:9 | Music box | Family name | The Parkers
         Mono portraits | Faces in black and white | 3 | Silver | Dissolve, Fade to black | Soft mono | 4:5 | Ambient | Thin elegance | Faces
-        Best nine | A grid to finish the year | 2 | Clean | Zoom out, Dissolve | Nine up | 1:1 | Funk | Best nine | NINE
+        Best nine | A grid to finish the year | 2 | Clean | Zoom out, Dissolve | Tiles | 1:1 | Funk | Best nine | NINE
         """),
         ("Education", """
         Quick lesson | One idea at a time | 2.5 | Clean | Push left, Cover | | 9:16 | Lo-fi loop | Lesson card | How tides work

@@ -8,26 +8,27 @@ struct ContentView: View {
     @State private var showPicker = false
     @State private var picked: [PhotosPickerItem] = []
     @State private var camera: CameraMode?
-    @State private var style: EditStyle?
-    @State private var styleTitle = ""
+    @State private var choice: TemplateChoice?
+    /// What the editor shows when it opens.
+    @State private var first: (Selection?, Panel?) = (nil, nil)
     @State private var working: String?
     @State private var problem: String?
     @State private var tab = 0
 
-    enum Intent { case video, photo, cutout, captions, style }
+    enum Intent { case video, photo, cutout, captions, template }
     enum CameraMode: String, Identifiable { case plain, prompter; var id: String { rawValue } }
 
     var body: some View {
         ZStack {
             TabView(selection: $tab) {
-                HomeView(store: store, start: start, record: { camera = $0 }, showTemplates: { tab = 1 }, open: { open = $0 }, fail: { problem = $0.localizedDescription }).tabItem { Label("Create", systemImage: "film.stack") }.tag(0)
-                TemplatesView { style = $0; styleTitle = $1; start(.style) }.tabItem { Label("Templates", systemImage: "square.grid.2x2") }.tag(1)
+                HomeView(store: store, start: start, record: { camera = $0 }, showTemplates: { tab = 1 }, open: { first = (nil, nil); open = $0 }, fail: { problem = $0.localizedDescription }).tabItem { Label("Create", systemImage: "film.stack") }.tag(0)
+                TemplatesView { choice = $0; start(.template) }.tabItem { Label("Templates", systemImage: "square.grid.2x2") }.tag(1)
             }
             .accessibilityHidden(open != nil)
             // Part of this screen, not a cover: a cover shown while the photo picker is closing never learns
             // where the status bar and keyboard are.
             if let open {
-                EditorHost(project: open, store: store) { self.open = nil }.id(open.id).transition(.move(edge: .bottom)).zIndex(1)
+                EditorHost(project: open, store: store, first: first) { self.open = nil }.id(open.id).transition(.move(edge: .bottom)).zIndex(1)
             }
         }
         .animation(.smooth(duration: 0.35), value: open?.id)
@@ -71,8 +72,8 @@ struct ContentView: View {
     private func hideKeyboard() { UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil) }
 
     private func create(_ intent: Intent, _ source: @escaping () async throws -> [URL]) {
-        working = intent == .style ? "Building your edit" : "Importing"
-        let style = style, title = styleTitle
+        working = intent == .template ? "Building your edit" : "Importing"
+        let choice = choice
         Task {
             var p = Project()
             p.name = Date().formatted(.dateTime.month(.abbreviated).day().hour().minute())
@@ -80,7 +81,10 @@ struct ContentView: View {
             do {
                 var media: [MediaRef] = []
                 for u in try await source() { media.append(try await MediaKit.add(u, to: folder)) }
-                if intent == .style, let style { try await style.apply(to: media, title: title, in: &p); p.name = style.name } else {
+                if intent == .template, let choice {
+                    try await choice.apply(to: media, in: &p)
+                    if case .cut = choice, p.clips.count < 2 { problem = "A transition goes between two clips. Add another one with the plus at the end of the timeline." }
+                } else {
                     p.isPhoto = intent == .photo || intent == .cutout
                     p.clips = media.map { Clip(media: $0, sourceDuration: $0.kind == .image ? 3 : $0.duration) }
                     if intent == .cutout {
@@ -91,7 +95,7 @@ struct ContentView: View {
                     }
                 }
                 try store.save(p)
-                self.style = nil
+                first = intent == .template ? choice?.first(in: p) ?? (nil, nil) : (nil, nil)
                 working = nil
                 open = p
             } catch {
@@ -199,30 +203,5 @@ private struct ProjectCover: View {
             Self.cache.setObject(i, forKey: project.id as NSUUID)
             image = i
         }
-    }
-}
-
-/// The Templates tab. Choosing one asks for clips, then builds the whole edit.
-struct TemplatesView: View {
-    let pick: (EditStyle, String) -> Void
-    @State private var title = ""
-    @State private var search = ""
-    @State private var group = "All"
-
-    var body: some View {
-        let found = EditStyle.all.filter { search.isEmpty ? group == "All" || $0.category == group : "\($0.name) \($0.category) \($0.blurb)".localizedCaseInsensitiveContains(search) }
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Templates").font(.largeTitle.bold())
-                Text("Pick one and add your clips. You get a finished cut you can still change.").font(.subheadline).foregroundStyle(Theme.dim)
-                SearchField(text: $search, prompt: "Search \(EditStyle.all.count) video templates")
-                if search.isEmpty { ChipRow(items: ["All"] + VideoTemplates.categories, selected: group) { group = $0 } }
-                TextField("Your title (optional)", text: $title).padding(14).background(Theme.raised, in: .rect(cornerRadius: 12))
-                if found.isEmpty { Text("Nothing matches “\(search)”.").font(.footnote).foregroundStyle(Theme.dim) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 12)], spacing: 16) {
-                    ForEach(found) { s in Button { pick(s, title) } label: { StyleCard(style: s) }.buttonStyle(.plain) }
-                }
-            }.padding(18)
-        }.background(Theme.back.ignoresSafeArea()).scrollDismissesKeyboard(.immediately)
     }
 }

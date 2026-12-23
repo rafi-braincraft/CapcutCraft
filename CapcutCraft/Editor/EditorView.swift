@@ -27,6 +27,7 @@ func loadPicked(_ items: [PhotosPickerItem]) async throws -> [URL] {
 struct EditorHost: View {
     let project: Project
     let store: ProjectStore
+    var first: (Selection?, Panel?) = (nil, nil)
     let close: () -> Void
     @State private var model: EditorModel?
     @Environment(\.scenePhase) private var phase
@@ -37,7 +38,10 @@ struct EditorHost: View {
         }
         .onAppear {
             guard model == nil else { return }
-            model = EditorModel(project: project, store: store)
+            let m = EditorModel(project: project, store: store)
+            m.selection = first.0
+            m.panel = first.1
+            model = m
             #if DEBUG
             if let model { SelfTest.arrange(model) }
             #endif
@@ -70,13 +74,14 @@ struct EditorView: View {
     var body: some View {
         GeometryReader { geo in
             // Heights follow the room there is, so small phones and the keyboard never squeeze out the canvas.
-            let room = geo.size.height, open = model.panel != nil
+            let room = geo.size.height, open = model.panel != nil, library = model.panel?.isLibrary == true
             VStack(spacing: 0) {
                 Isolate { header }.probe("header")
                 CanvasView(model: model).padding(.vertical, 10).padding(.horizontal, 16).frame(maxHeight: .infinity).clipped().probe("canvas")
                 if !model.isPhoto, !(open && room < 600) {
                     Isolate { transport }
-                    ZStack { if settled { TrackView(model: model, addingMedia: $addingMain) } else { Color.clear } }.frame(height: open ? min(128, room * 0.15) : min(210, room * 0.3))
+                    ZStack { if settled { TrackView(model: model, addingMedia: $addingMain) } else { Color.clear } }
+                        .frame(height: library ? 0 : open ? min(128, room * 0.15) : min(210, room * 0.3)).clipped().allowsHitTesting(!library).accessibilityHidden(library)
                 }
                 // The toolbar stays behind an open panel; rebuilding its buttons every time cost several frames.
                 ZStack(alignment: .bottom) {
@@ -262,6 +267,8 @@ struct EditorView: View {
         }
         if photo { return [Tool(id: "Edit photo", icon: "photo") { model.selection = model.project.clips.first.map { .clip($0.id) } }] }
         return [Tool(id: "Split", icon: "scissors") { model.split() },
+                Tool(id: "Effects", icon: "sparkles", act: open(.effects)),
+                Tool(id: "Transitions", icon: "rectangle.righthalf.inset.filled.arrow.right") { model.openTransitions() },
                 Tool(id: "Text", icon: "textformat") { model.addText("Your text"); model.panel = .text },
                 Tool(id: "Text templates", icon: "textformat.alt", act: open(.designs)),
                 Tool(id: "Captions", icon: "captions.bubble", act: open(.captions)),
@@ -272,7 +279,6 @@ struct EditorView: View {
                 Tool(id: "Speech", icon: "waveform.and.person.filled", act: open(.speech)),
                 Tool(id: "Overlay", icon: "square.on.square") { pick(.overlay) },
                 Tool(id: "Stickers", icon: "face.smiling", act: open(.stickers)),
-                Tool(id: "Effects", icon: "sparkles", act: open(.effects)),
                 Tool(id: "Looks", icon: "camera.filters", act: open(.looks)),
                 Tool(id: "Adjust", icon: "slider.horizontal.3") { model.addLayer(.adjust, "Adjust"); model.panel = .adjust },
                 Tool(id: "Cut pauses", icon: "waveform.path.badge.minus") { model.removeSilences() },

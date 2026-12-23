@@ -34,13 +34,18 @@ struct PanelView: View {
             .padding(.leading, 16).padding(.trailing, 6)
             // As an overlay the content is measured once, at its real size. Inside the stack it was measured several times.
             Color.clear.overlay {
-                ScrollView(.vertical, showsIndicators: false) {
-                    // Many panels are a plain list of rows. Without this stack they were drawn on top of each other.
-                    VStack(alignment: .leading, spacing: 10) { content }.padding(.horizontal, 16).padding(.bottom, 14).frame(maxWidth: .infinity, alignment: .leading)
+                switch panel {
+                case .effects: EffectsPanel(model: model)
+                case .transition(let id): TransitionPanel(model: model, id: id)
+                default:
+                    ScrollView(.vertical, showsIndicators: false) {
+                        // Many panels are a plain list of rows. Without this stack they were drawn on top of each other.
+                        VStack(alignment: .leading, spacing: 10) { content }.padding(.horizontal, 16).padding(.bottom, 14).frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }
-        .frame(height: min(panel == .transcript || panel == .textStyle || panel == .designs || panel == .effects ? 330 : 262, room * 0.42))
+        .frame(height: panel.isLibrary ? min(372, room * 0.46) : min(panel == .transcript || panel == .textStyle || panel == .designs ? 330 : 262, room * 0.42))
         .background(Theme.raised.opacity(0.55))
         .fileImporter(isPresented: $importingFont, allowedContentTypes: [.font], allowsMultipleSelection: true, onCompletion: addFonts)
         .overlay(alignment: .top) { Theme.line.frame(height: 1) }
@@ -80,7 +85,6 @@ struct PanelView: View {
         switch panel {
         case .canvas: canvas
         case .background: background
-        case .effects: effects
         case .looks: looks
         case .adjust, .hsl, .curves: adjust
         case .text: text
@@ -105,8 +109,7 @@ struct PanelView: View {
                 Flow(spacing: 8) { ForEach(AudioLab.voices, id: \.self) { n in Chip(title: n, on: model.selectedAudio?.voice == n) { model.applyVoice(n) } } }
                 Text("Effects stack. Use undo to go back.").font(.caption).foregroundStyle(Theme.dim)
             }
-        case .transition(let id): transition(id)
-        case .layer: EmptyView()
+        case .effects, .transition, .layer: EmptyView()
         }
     }
 
@@ -140,24 +143,6 @@ struct PanelView: View {
     }
 
     // MARK: Colour and effects
-
-    private var effects: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let e = model.selectedEffect, e.kind == .effect { SliderRow(title: "Amount", value: e.amount, range: 0.05...1, reset: 0.7) { v in model.editEffect("amount") { $0.amount = v } } }
-            Picker("Kind", selection: $tab) { Text("Templates").tag(0); Text("Single effects").tag(1) }.pickerStyle(.segmented).probe("row tabs").onChange(of: tab) { group = 0 }
-            if tab == 0 { SearchField(text: $search, prompt: "Search \(EffectTemplates.all.count) effects") }
-            let singles = Effects.groups + [("Particles", Overlays.particles), ("Frames", Overlays.frames), ("Colour and light", Overlays.washes)]
-            if tab == 1 || search.isEmpty { groups(tab == 0 ? EffectTemplates.categories : singles.map(\.0)) }
-            let names = tab == 1 ? singles[min(group, singles.count - 1)].1 : EffectTemplates.all.filter { search.isEmpty ? $0.category == EffectTemplates.categories[min(group, EffectTemplates.categories.count - 1)] : "\($0.name) \($0.category)".localizedCaseInsensitiveContains(search) }.map(\.name)
-            let basic = tab == 1 && group < Effects.groups.count
-            if names.isEmpty { Text("Nothing matches “\(search)”.").font(.footnote).foregroundStyle(Theme.dim) }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 8) {
-                ForEach(names, id: \.self) { n in
-                    Tile(model: model, title: n, on: model.selectedEffect?.name == n) { basic ? Effects.apply(n, to: $0, time: 0.12, amount: 0.8) : Effects.apply(n, to: $0, time: TemplatePreview.previewTime, amount: 0.7) } action: { model.addLayer(.effect, n) }
-                }
-            }
-        }
-    }
 
     private var looks: some View {
         let names = NSOrderedSet(array: Look.all.map(\.group)).array as! [String]
@@ -524,29 +509,6 @@ struct PanelView: View {
             }
         }
     }
-
-    private func transition(_ id: UUID) -> some View {
-        let now = model.clip(id)?.transition
-        func set(_ key: String?, _ t: TransitionRef?) {
-            model.change(key) { p in if let i = p.clips.firstIndex(where: { $0.id == id }) { p.clips[i].transition = t } }
-        }
-        return VStack(alignment: .leading, spacing: 10) {
-            groups(Transitions.groups.map(\.0))
-            Flow(spacing: 8) {
-                Chip(title: "None", on: now == nil) { set(nil, nil) }
-                ForEach(Transitions.groups[min(group, Transitions.groups.count - 1)].1, id: \.self) { n in
-                    Chip(title: n, on: now?.name == n) {
-                        set(nil, TransitionRef(name: n, duration: now?.duration ?? 0.6))
-                        if let p = model.project.placed.first(where: { $0.clip.id == id }) { model.playhead = max(0, p.end - p.overlapOut - 0.3); model.play() }
-                    }
-                }
-            }
-            if let now {
-                SliderRow(title: "Length", value: now.duration, range: 0.1...2, reset: 0.6, format: { String(format: "%.1fs", $0) }) { v in set("tr", TransitionRef(name: now.name, duration: v)) }
-                Button("Apply to every cut") { model.change { p in for i in p.clips.indices.dropLast() { p.clips[i].transition = now } } }.font(.footnote.weight(.medium)).tint(Theme.accent).frame(minHeight: 36)
-            }
-        }
-    }
 }
 
 struct TextPreset: Identifiable {
@@ -772,8 +734,6 @@ nonisolated enum PreviewQueue {
 /// Pictures for the template lists, drawn off the main thread by the export renderer.
 nonisolated enum TemplatePreview {
     private static let store: NSCache<NSString, Box<CGImage>> = { let c = NSCache<NSString, Box<CGImage>>(); c.countLimit = 120; return c }()
-    /// A moment when beat effects are at full strength and moving light is in frame.
-    static let previewTime = 1.02
     static func cached(_ key: String) -> CGImage? { store.object(forKey: key as NSString)?.value }
 
     /// Cropped to the words, so a small caption reads as well in the list as a big title.
@@ -794,7 +754,7 @@ nonisolated enum TemplatePreview {
         let full = p.size(short: 240)
         var i = scene(full, seed: s.name.utf8.reduce(0) { $0 &* 31 &+ Int($1) } & 0xffff)
         i = ColorEngine.look(i, s.look, 0.85)
-        if let e = s.effect { i = Effects.apply(e, to: i, time: previewTime, amount: s.effectAmount) }
+        if let e = s.effect { i = Effects.apply(e, to: i, time: Effects.bestMoment, amount: s.effectAmount) }
         var items: [TextItem] = []
         if let d = s.design.flatMap(TextTemplates.named) { items = d.items(in: still(p), at: 0, length: 3, main: s.words) }
         else { items = [TextItem(text: s.name, start: 0, style: s.title)] }

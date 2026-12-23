@@ -40,8 +40,21 @@ nonisolated enum Effects {
             .transformed(by: .init(rotationAngle: .pi / 2)).cropped(to: e)
     }
 
-    static func apply(_ name: String, to i: CIImage, time t: Double, amount k: Double) -> CIImage {
-        let e = i.extent, c = CIVector(cgPoint: e.mid), side = min(e.width, e.height)
+    /// A moment when beats are at full strength and moving light is in the picture. Photos show effects as they are then.
+    static let bestMoment = 1.02
+
+    /// Runs any effect by name. `t` is the time since it began and `length` how long it lasts.
+    /// `body` finds the people in a picture; see `PersonCutout.map`.
+    static func apply(_ name: String, to i: CIImage, time t: Double, amount k: Double, length: Double = 3,
+                      tuning: EffectTuning? = nil, body: ((CIImage) -> CIImage?)? = nil) -> CIImage {
+        var run = EffectRun(input: i, time: t, length: length, tuning: tuning ?? EffectTuning(), body: body)
+        // 0.7 is the default strength, so an effect looks as designed until the slider moves.
+        return EffectTemplates.steps(name, mix: tuning?.layers).reduce(i) { run.draw($1, on: $0, strength: k / 0.7) }.cropped(to: i.extent)
+    }
+
+    /// One of the effects in `groups`. Nil for any other name. `turn` is in degrees and `centre` in lengths of the short side, y up.
+    static func single(_ name: String, to i: CIImage, time t: Double, amount k: Double, turn: Double = 0, centre: CGPoint = .zero) -> CIImage? {
+        let e = i.extent, side = min(e.width, e.height), c = CIVector(x: e.midX + centre.x * side, y: e.midY + centre.y * side)
         let tick = (t * 12).rounded(.down)
         func shaken(_ dx: Double, _ dy: Double, _ deg: Double = 0, _ zoom: Double = 1) -> CIImage {
             i.clampedToExtent().turned(scale: zoom, degrees: deg, about: e.mid).moved(dx, dy).cropped(to: e)
@@ -51,11 +64,11 @@ nonisolated enum Effects {
             let q = (t * 18).rounded(.down)
             return shaken(noise(q) * side * 0.035 * k, noise(q + 50) * side * 0.035 * k, noise(q + 99) * 2 * k, 1 + 0.08 * k)
         case "Zoom pulse": return shaken(0, 0, 0, 1 + 0.22 * k * pow(1 - (t * 2).truncatingRemainder(dividingBy: 1), 3))
-        case "Swing": return shaken(0, 0, sin(t * 4) * 7 * k, 1 + 0.18 * k)
+        case "Swing": return shaken(0, 0, sin(t * 4.19) * 7 * k, 1 + 0.18 * k)
         case "Strobe":
-            return Int(t * 10) % 2 == 0 ? i : i.apply("CIColorControls", ["inputBrightness": 0.7 * k])
+            return Int(t * 10) % 2 == 1 ? i : i.apply("CIColorControls", ["inputBrightness": 0.7 * k])
         case "Zoom blur": return i.bounded("CIZoomBlur", ["inputCenter": c, "inputAmount": side * 0.045 * k])
-        case "Motion blur": return i.bounded("CIMotionBlur", ["inputRadius": side * 0.05 * k, "inputAngle": 0])
+        case "Motion blur": return i.bounded("CIMotionBlur", ["inputRadius": side * 0.05 * k, "inputAngle": turn * .pi / 180])
         case "Spin blur":
             let a = i.clampedToExtent()
             var out = a
@@ -79,7 +92,7 @@ nonisolated enum Effects {
                     .cropped(to: band.intersection(e)).composited(over: out)
             }
             return out
-        case "RGB split": return split(i, side * 0.022 * k * (1 + 0.4 * sin(t * 5)), side * 0.006 * k)
+        case "RGB split": return split(i, side * 0.022 * k * (1 + 0.4 * sin(t * 4.19)), side * 0.006 * k)
         case "VHS":
             let soft = split(i.bounded("CIMotionBlur", ["inputRadius": side * 0.006 * k, "inputAngle": 0]), side * 0.008 * k)
                 .apply("CIColorControls", ["inputSaturation": 1 + 0.35 * k, "inputContrast": 1 - 0.08 * k])
@@ -97,7 +110,7 @@ nonisolated enum Effects {
                 .bounded("CIGaussianBlur", ["inputRadius": side * 0.03])
             return hot.opacity(k).apply("CIScreenBlendMode", ["inputBackgroundImage": i]).cropped(to: e)
         case "Light leak":
-            let x = e.minX + e.width * (0.5 + 0.6 * sin(t * 0.9)), y = e.minY + e.height * (0.5 + 0.5 * cos(t * 0.7))
+            let x = e.minX + e.width * (0.5 + 0.6 * sin(t * 1.047)), y = e.minY + e.height * (0.5 + 0.5 * cos(t * 1.047))
             let leak = CIFilter(name: "CIRadialGradient", parameters: [
                 "inputCenter": CIVector(x: x, y: y), "inputRadius0": 0, "inputRadius1": side * 0.95,
                 "inputColor0": CIColor(red: 1, green: 0.45, blue: 0.12, alpha: 0.9 * k), "inputColor1": CIColor.clear])!.outputImage!
@@ -117,7 +130,7 @@ nonisolated enum Effects {
             let h = e.height * 0.13 * k
             return i.cropped(to: e.insetBy(dx: 0, dy: h)).composited(over: RGBA.black.image(e))
         case "Fisheye": return i.bounded("CIBumpDistortion", ["inputCenter": c, "inputRadius": side * 0.8, "inputScale": 0.7 * k])
-        case "Swirl": return i.bounded("CITwirlDistortion", ["inputCenter": c, "inputRadius": side * 0.6, "inputAngle": sin(t * 1.5) * 3 * k])
+        case "Swirl": return i.bounded("CITwirlDistortion", ["inputCenter": c, "inputRadius": side * 0.6, "inputAngle": sin(t * 2.094) * 3 * k])
         case "Kaleidoscope": return i.bounded("CIKaleidoscope", ["inputCount": 6, "inputCenter": c, "inputAngle": t * 0.4 * k])
         case "Mirror":
             let left = i.cropped(to: CGRect(x: e.minX, y: e.minY, width: e.width / 2, height: e.height))
@@ -154,8 +167,88 @@ nonisolated enum Effects {
         case "Sketch":
             let s = i.apply("CIPhotoEffectMono").bounded("CILineOverlay", ["inputThreshold": 0.12, "inputContrast": 40])
             return i.mixed(with: s.composited(over: RGBA.white.image(e)), k)
-        default: return EffectTemplates.apply(name, to: i, time: t, amount: k)
+        default: return nil
         }
+    }
+}
+
+/// Draws the layers of one effect at one moment.
+nonisolated struct EffectRun {
+    /// Every effect is made to come round in three seconds. Another speed only changes this clock.
+    private let clock: Double
+    private let loop: Double, left: Double
+    private let set: EffectTuning, centre: CGPoint, input: CIImage, body: ((CIImage) -> CIImage?)?
+    private var person: CIImage??
+    /// Chosen colours go to the first layer that has a colour.
+    private var color: RGBA?, second: RGBA?
+
+    init(input: CIImage, time: Double, length: Double, tuning: EffectTuning, body: ((CIImage) -> CIImage?)?) {
+        let e = input.extent, side = max(min(e.width, e.height), 1), pace = 3 / max(tuning.loop, 0.1)
+        clock = tuning.once ? time : time * pace
+        loop = tuning.once ? -max(length, 0.1) : 3
+        left = (length - time) * (tuning.once ? 1 : pace)
+        centre = tuning.point.map { CGPoint(x: $0[0] * e.width / side, y: -$0[1] * e.height / side) } ?? .zero
+        set = tuning; self.input = input; self.body = body; color = tuning.color; second = tuning.second
+    }
+
+    mutating func draw(_ s: EffectTemplate.Step, on image: CIImage, strength: Double) -> CIImage {
+        var k = min(s.amount * strength, 1)
+        if let b = s.beat { k *= pow(1 - (clock * b).truncatingRemainder(dividingBy: 1), 2) }
+        guard k > 0.02 else { return image }
+        let uses = EffectTemplates.uses(s.name), a = uses.contains("a") ? color ?? s.color : s.color, b = uses.contains("b") ? second ?? s.second : s.second
+        if uses.contains("a") { color = nil }
+        if uses.contains("b") { second = nil }
+        let turn = uses.contains("d") ? set.angle ?? s.angle ?? 0 : s.angle ?? 0
+        guard s.isDrawn else {
+            if Look.byName[s.name] != nil { return ColorEngine.look(image, s.name, k) }
+            return Overlays.apply(s.name, to: image, time: clock, amount: k, color: a, second: b) ?? Effects.single(s.name, to: image, time: clock, amount: k, turn: turn, centre: centre) ?? image
+        }
+        guard let info = Kernels.info[s.name] else { return image }
+        var images = [image], time = clock
+        switch s.name {
+        case "open": time = clock
+        case "close": time = left
+        case "developing": time = clock / 2
+        default: break
+        }
+        if ["open", "close", "developing"].contains(s.name), time >= 1 { return image }
+        if uses.contains("m") {
+            if person == nil { person = .some(body?(input)) }
+            let map = person ?? nil
+            if s.name == "parallax" { images.append(BodyMap.depth(map, input.extent)) } else if let map { images.append(map) } else { return image }
+        }
+        return Kernels.draw(s.name, images, in: input.extent, .init(time: time, amount: k, variant: uses.contains("s") ? set.size ?? s.variant : s.variant, angle: turn, point: centre, loop: loop,
+                                                                    a: a ?? info.a, b: b ?? (s.color == nil ? info.b : a ?? info.b))) ?? image
+    }
+}
+
+/// What body effects read: where the people are, from exact to very soft.
+nonisolated enum BodyMap {
+    /// Red is exact, green a little soft and blue very soft. `mask` is white where people are and covers `e`.
+    static func make(_ mask: CIImage, _ e: CGRect) -> CIImage {
+        func only(_ i: CIImage, _ n: Int) -> CIImage {
+            let on = CIVector(x: 1, y: 0, z: 0, w: 0), off = CIVector(x: 0, y: 0, z: 0, w: 0)
+            return i.apply("CIColorMatrix", ["inputRVector": n == 0 ? on : off, "inputGVector": n == 1 ? on : off, "inputBVector": n == 2 ? on : off])
+        }
+        func add(_ a: CIImage, _ b: CIImage) -> CIImage { a.apply("CIAdditionCompositing", ["inputBackgroundImage": b]) }
+        return add(add(only(mask, 0), only(soft(mask, e, 0.013), 1)), only(soft(mask, e, 0.065), 2)).cropped(to: e).settingAlphaOne(in: e)
+    }
+
+    /// Bright where things are near: people, then the ground in front of them. Works without people too.
+    static func depth(_ map: CIImage?, _ e: CGRect) -> CIImage {
+        let ground = CIFilter(name: "CILinearGradient", parameters: ["inputPoint0": CIVector(x: 0, y: e.minY), "inputPoint1": CIVector(x: 0, y: e.maxY),
+            "inputColor0": CIColor(red: 0.55, green: 0.55, blue: 0.55), "inputColor1": CIColor.black])!.outputImage!.cropped(to: e)
+        guard let map else { return ground }
+        let g = CIVector(x: 0, y: 1.7, z: 0, w: 0)
+        let near = soft(map.apply("CIColorMatrix", ["inputRVector": g, "inputGVector": g, "inputBVector": g]).apply("CIColorClamp"), e, 0.028)
+        return near.apply("CIMaximumCompositing", ["inputBackgroundImage": ground]).cropped(to: e)
+    }
+
+    /// Blurred at a small size, so it costs the same at 720p and 4K. `r` is a fraction of the short side.
+    private static func soft(_ i: CIImage, _ e: CGRect, _ r: Double) -> CIImage {
+        let side = min(e.width, e.height), k = min(1, 240 / max(side, 1))
+        return i.moved(-e.minX, -e.minY).transformed(by: .init(scaleX: k, y: k)).bounded("CIGaussianBlur", ["inputRadius": r * side * k])
+            .transformed(by: .init(scaleX: 1 / k, y: 1 / k)).moved(e.minX, e.minY)
     }
 }
 
@@ -168,7 +261,32 @@ nonisolated enum Transitions {
         ("Effect", ["Glitch cut", "Pixels", "Flash", "Ripple", "Copy machine", "Page curl"]),
     ]
 
-    static func apply(_ name: String, from a: CIImage, to b: CIImage, progress: Double, rect e: CGRect) -> CIImage {
+    /// Runs any transition: one of the moves below or in EffectKernels.metal, with light, blur and overlays that peak at the cut.
+    static func apply(_ r: TransitionRef, from a: CIImage, to b: CIImage, progress: Double, rect e: CGRect) -> CIImage {
+        let p = min(max(progress, 0), 1), steps = TransitionTemplates.steps(r), strength = (r.amount ?? 0.7) / 0.7
+        guard let move = steps.first else { return a.mixed(with: b, p) }
+        let i = move.isDrawn ? drawn(move, r, a, b, p, strength, e) : single(move.name, from: a, to: b, progress: p, rect: e)
+        guard steps.count > 1 else { return i }
+        // Chosen colours belong to the move. When it has none they go to the first layer that does.
+        let own = move.isDrawn ? Kernels.info[Kernels.key(move.name)]?.uses ?? [] : []
+        var set = EffectTuning()
+        set.angle = r.angle
+        if !own.contains("a") { set.color = r.color }
+        if !own.contains("b") { set.second = r.second }
+        // Whatever is laid over the cut makes one full round while the clips change, and is gone at both ends.
+        var run = EffectRun(input: i, time: p * 3, length: 3, tuning: set, body: nil)
+        return steps.dropFirst().reduce(i) { run.draw($1, on: $0, strength: strength * pow(sin(p * .pi), 1.2)) }.cropped(to: e)
+    }
+
+    private static func drawn(_ s: EffectTemplate.Step, _ r: TransitionRef, _ a: CIImage, _ b: CIImage, _ p: Double, _ strength: Double, _ e: CGRect) -> CIImage {
+        if p <= 0 { return a }
+        if p >= 1 { return b }
+        let name = Kernels.key(s.name), info = Kernels.info[name]
+        return Kernels.draw(name, [a, b], in: e, .init(time: p, amount: min(s.amount * strength, 1), variant: s.variant, angle: r.angle ?? s.angle ?? 0,
+                                                       a: r.color ?? s.color ?? info?.a ?? .white, b: r.second ?? s.second ?? info?.b ?? .white)) ?? a.mixed(with: b, p)
+    }
+
+    static func single(_ name: String, from a: CIImage, to b: CIImage, progress: Double, rect e: CGRect) -> CIImage {
         let p = min(max(progress, 0), 1), s = Ease.easeInOut(p), w = e.width, h = e.height
         let side = min(w, h), c = CIVector(cgPoint: e.mid), hump = sin(p * .pi)
         func over(_ top: CIImage, _ bottom: CIImage) -> CIImage { top.composited(over: bottom).cropped(to: e) }
@@ -238,7 +356,7 @@ nonisolated enum Transitions {
             return out.cropped(to: e)
         case "Swipe": return ci("CISwipeTransition", ["inputExtent": CIVector(cgRect: e), "inputColor": CIColor.white, "inputWidth": side * 0.3, "inputOpacity": 0.3])
         case "Glitch cut" where hump < 0.2: return p < 0.5 ? a : b
-        case "Glitch cut": return Effects.apply("Glitch", to: p < 0.5 ? a : b, time: p * 3, amount: hump)
+        case "Glitch cut": return Effects.single("Glitch", to: p < 0.5 ? a : b, time: p * 3, amount: hump)!
         case "Pixels": return a.mixed(with: b, s).bounded("CIPixellate", ["inputCenter": c, "inputScale": max(1, hump * side * 0.09)])
         case "Flash":
             return (p < 0.5 ? a : b).mixed(with: RGBA.white.image(e), pow(hump, 3))

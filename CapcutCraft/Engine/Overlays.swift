@@ -17,6 +17,8 @@ nonisolated enum Overlays {
     static let frames = ["Film frame", "Polaroid", "Viewfinder", "Camcorder", "Border", "Double border", "Rounded frame", "Corners", "Browser", "Story bars"]
     static let washes = ["Wash", "Duotone", "Sun rays", "Edge light", "Colour cycle", "Halftone", "Line print", "Wave", "Tiles", "Thirds", "Push in", "Drift", "Beam"]
 
+    static let all = particles + frames + washes + Drawings.names
+
     nonisolated(unsafe) private static let cache: NSCache<NSString, CIImage> = { let c = NSCache<NSString, CIImage>(); c.countLimit = 24; return c }()
 
     /// Returns nil when `name` isn't one of ours.
@@ -26,6 +28,9 @@ nonisolated enum Overlays {
         if particles.contains(name) {
             guard let p = draw(e, limit: 960, { particle(name, $0, $1, t, k, color) }) else { return i }
             return ["Bokeh", "Embers", "Twinkle", "Dust"].contains(name) ? screen(p) : p.composited(over: i).cropped(to: e)
+        }
+        if Drawings.names.contains(name) {
+            return draw(e, limit: 1280) { Drawings.draw(name, $0, $1, t, k, color) }.map { $0.composited(over: i).cropped(to: e) } ?? i
         }
         if frames.contains(name) {
             let blink = name == "Viewfinder" || name == "Camcorder" ? Int(t * 1.5) % 2 : 0, sec = name == "Camcorder" ? Int(t) : 0
@@ -50,8 +55,8 @@ nonisolated enum Overlays {
         case "Edge light":
             let g = CIFilter(name: "CIRadialGradient", parameters: ["inputCenter": c, "inputRadius0": side * 0.42, "inputRadius1": hypot(e.width, e.height) * 0.55,
                 "inputColor0": CIColor.clear, "inputColor1": (color ?? RGBA(hex: "ff2fa0")).ci])!.outputImage!
-            return screen(g.opacity(k * (0.75 + 0.25 * sin(t * 4))))
-        case "Colour cycle": return i.mixed(with: i.apply("CIHueAdjust", ["inputAngle": t * 1.8]), k).cropped(to: e)
+            return screen(g.opacity(k * (0.75 + 0.25 * sin(t * 4.19))))
+        case "Colour cycle": return i.mixed(with: i.apply("CIHueAdjust", ["inputAngle": t * 2.094]), k).cropped(to: e)
         case "Halftone":
             let d = i.bounded("CIDotScreen", ["inputCenter": c, "inputAngle": 0.6, "inputWidth": max(3, side * 0.014), "inputSharpness": 0.75])
             let tone = color.map { d.apply("CIFalseColor", ["inputColor0": $0.ci, "inputColor1": (second ?? .white).ci]) } ?? d.apply("CIOverlayBlendMode", ["inputBackgroundImage": i])
@@ -64,7 +69,7 @@ nonisolated enum Overlays {
             let bands = 24, h = e.height / Double(bands)
             for n in 0..<bands {
                 let r = CGRect(x: e.minX, y: e.minY + Double(n) * h, width: e.width, height: h + 1)
-                out = i.clampedToExtent().moved(sin(Double(n) * 0.5 + t * 5) * side * 0.03 * k, 0).cropped(to: r.intersection(e)).composited(over: out)
+                out = i.clampedToExtent().moved(sin(Double(n) * 0.5 + t * 4.19) * side * 0.03 * k, 0).cropped(to: r.intersection(e)).composited(over: out)
             }
             return out
         case "Tiles", "Thirds":
@@ -74,11 +79,11 @@ nonisolated enum Overlays {
             var out = RGBA.black.image(e)
             for x in 0..<n { for y in 0..<rows { out = small.moved(e.minX + (Double(x) + 0.5) * w, e.minY + (Double(y) + 0.5) * h).composited(over: out) } }
             return out.cropped(to: e)
-        case "Push in": return i.clampedToExtent().turned(scale: 1 + min(t * 0.05, 0.5) * k * 1.4, about: e.mid).cropped(to: e)
+        case "Push in": return i.clampedToExtent().turned(scale: 1 + (0.5 - 0.5 * cos(t * .pi / 3)) * 0.28 * k, about: e.mid).cropped(to: e)
         case "Drift":
-            return i.clampedToExtent().turned(scale: 1 + 0.12 * k, about: e.mid).moved(sin(t * 0.8) * side * 0.04 * k, cos(t * 0.6) * side * 0.03 * k).cropped(to: e)
+            return i.clampedToExtent().turned(scale: 1 + 0.12 * k, about: e.mid).moved(sin(t * 2.094) * side * 0.04 * k, cos(t * 1.047) * side * 0.03 * k).cropped(to: e)
         case "Beam":
-            let x = e.minX + e.width * ((t * 0.45).truncatingRemainder(dividingBy: 1.4) - 0.2), w = side * 0.24
+            let x = e.minX + e.width * ((t * 1.4 / 3).truncatingRemainder(dividingBy: 1.4) - 0.2), w = side * 0.24
             func half(_ from: Double) -> CIImage {
                 CIFilter(name: "CISmoothLinearGradient", parameters: ["inputPoint0": CIVector(x: from, y: 0), "inputPoint1": CIVector(x: x, y: 0),
                     "inputColor0": CIColor.clear, "inputColor1": (color ?? .white).ci])!.outputImage!.cropped(to: CGRect(x: min(from, x), y: e.minY - side, width: w, height: e.height + side * 2))
@@ -104,8 +109,8 @@ nonisolated enum Overlays {
         let far = hypot(s.width, s.height) * 1.05, sun = CGPoint(x: s.width * 0.88, y: -s.height * 0.05), space = CGColorSpace(name: CGColorSpace.sRGB)!
         let fade = CGGradient(colorsSpace: space, colors: [c.alpha(0.9).cg, c.alpha(0.32).cg, c.alpha(0).cg] as CFArray, locations: [0, 0.35, 1])!
         for n in 0..<12 {
-            let v = Double(n), a = Double.pi * (0.5 + 0.043 * v) + sin(t * 0.25 + v * 1.7) * 0.02
-            let half = 0.014 + 0.034 * (Effects.noise(v * 3.3) * 0.5 + 0.5), on = 0.4 + 0.6 * (0.5 + 0.5 * sin(t * 0.7 + v * 2.1))
+            let v = Double(n), a = Double.pi * (0.5 + 0.043 * v) + sin(t * 2.094 + v * 1.7) * 0.012
+            let half = 0.014 + 0.034 * (Effects.noise(v * 3.3) * 0.5 + 0.5), on = 0.4 + 0.6 * (0.5 + 0.5 * sin(t * 2.094 + v * 2.1))
             g.saveGState()
             g.setAlpha(on)
             g.move(to: sun)
@@ -117,14 +122,6 @@ nonisolated enum Overlays {
         }
         let glow = CGGradient(colorsSpace: space, colors: [c.alpha(0.9).cg, c.alpha(0).cg] as CFArray, locations: [0, 1])!
         g.drawRadialGradient(glow, startCenter: sun, startRadius: 0, endCenter: sun, endRadius: far * 0.45, options: [])
-    }
-
-    private static func heart(_ s: Double) -> CGPath {
-        let p = CGMutablePath()
-        p.move(to: CGPoint(x: 0, y: s * 0.45))
-        p.addCurve(to: CGPoint(x: 0, y: -s * 0.2), control1: CGPoint(x: -s * 0.75, y: -s * 0.05), control2: CGPoint(x: -s * 0.35, y: -s * 0.65))
-        p.addCurve(to: CGPoint(x: 0, y: s * 0.45), control1: CGPoint(x: s * 0.35, y: -s * 0.65), control2: CGPoint(x: s * 0.75, y: -s * 0.05))
-        return p
     }
 
     private static func particle(_ name: String, _ g: CGContext, _ s: CGSize, _ t: Double, _ k: Double, _ color: RGBA?) {
@@ -170,7 +167,7 @@ nonisolated enum Overlays {
                 }
             case "Hearts":
                 let life = wrap(b + t * (0.1 + 0.12 * d)), z = side * (0.03 + 0.05 * d)
-                g.translateBy(x: (a + sin(t * 1.2 + q * 9) * 0.03) * s.width, y: (1.08 - life * 1.2) * s.height); g.setFillColor((color ?? RGBA(hex: n % 2 == 0 ? "ff4d6d" : "ff8fa3")).alpha(min(1, (1 - life) * 2)).cg); g.addPath(heart(z)); g.fillPath()
+                g.translateBy(x: (a + sin(t * 1.2 + q * 9) * 0.03) * s.width, y: (1.08 - life * 1.2) * s.height); g.setFillColor((color ?? RGBA(hex: n % 2 == 0 ? "ff4d6d" : "ff8fa3")).alpha(min(1, (1 - life) * 2)).cg); g.addPath(Drawings.heart(z)); g.fillPath()
             case "Bubbles":
                 let z = side * (0.015 + 0.04 * d), y = (1.1 - wrap(b + t * (0.06 + 0.1 * d)) * 1.2) * s.height, x = (a + sin(t + q * 9) * 0.02) * s.width, c = color ?? .white
                 g.setStrokeColor(c.alpha(0.6).cg); g.setLineWidth(max(1, side * 0.003)); g.strokeEllipse(in: CGRect(x: x - z, y: y - z, width: z * 2, height: z * 2)); g.setFillColor(c.alpha(0.55).cg); g.fillEllipse(in: CGRect(x: x - z * 0.55, y: y - z * 0.6, width: z * 0.35, height: z * 0.35))

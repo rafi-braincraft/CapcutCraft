@@ -44,7 +44,7 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
         var canvas: CIImage
         if active.count > 1, let transition = active[0].clip.transition, active[0].overlapOut > 0 {
             let p = (t - active[1].start) / active[0].overlapOut
-            canvas = Transitions.apply(transition.name, from: full(active[0]), to: full(active[1]), progress: p, rect: rect)
+            canvas = Transitions.apply(transition, from: full(active[0]), to: full(active[1]), progress: p, rect: rect)
         } else if let p = active.last ?? scene.placed.last {
             canvas = full(p)
         } else {
@@ -55,9 +55,15 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
             let layer = picture(o, local: t - o.start, duration: o.duration, size: size, scene: scene, frame: frame)
             canvas = place(layer.image, blend: o.blend, over: canvas).cropped(to: rect)
         }
+        // People are looked for once per picture, and only when an effect asks for them.
+        var found: CIImage??
+        func people(_ picture: CIImage) -> CIImage? {
+            if found == nil { found = .some(person.map(picture, still: project.isPhoto ? Self.arrangement(project, size) : nil)) }
+            return found ?? nil
+        }
         for f in project.effects.sorted(by: { $0.lane < $1.lane }) where t >= f.start && t < f.end {
             switch f.kind {
-            case .effect: canvas = Effects.apply(f.name, to: canvas, time: t - f.start, amount: f.amount)
+            case .effect: canvas = Effects.apply(f.name, to: canvas, time: project.isPhoto ? Effects.bestMoment : t - f.start, amount: f.amount, length: f.duration, tuning: f.tuning, body: people)
             case .look: canvas = ColorEngine.look(canvas, f.name, f.amount)
             case .adjust: canvas = ColorEngine.adjust(canvas, f.adjust, time: t)
             }
@@ -67,6 +73,11 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
             if let image = text(item, local: t - item.start, size: size) { canvas = image.composited(over: canvas) }
         }
         return canvas.cropped(to: rect)
+    }
+
+    /// Stays the same while only colours and strengths of a photo change, so people aren't looked for again.
+    private static func arrangement(_ p: Project, _ size: CGSize) -> String {
+        "\(size)" + (p.clips + p.overlays).map { "|\($0.media.file)\($0.crop)\($0.transform)\($0.fill)\($0.flipH)\($0.flipV)\($0.cutout)\($0.mask)" }.joined()
     }
 
     private func place(_ image: CIImage?, blend: BlendMode, over bg: CIImage) -> CIImage {
@@ -233,6 +244,22 @@ nonisolated final class PersonCutout: @unchecked Sendable {
             if let key { stills.setObject(m, forKey: key as NSString) }
         }
         return image.apply("CIBlendWithMask", ["inputBackgroundImage": CIImage.empty(), "inputMaskImage": mask])
+    }
+
+    /// Where people are, as `BodyMap` describes it. Nil when that can't be worked out.
+    func map(_ picture: CIImage, still key: String?) -> CIImage? {
+        if let key, let hit = stills.object(forKey: "map\(key)" as NSString) { return hit }
+        // Vision would draw the whole picture again by itself, so it gets a small copy.
+        let e = picture.extent, k = min(1, 512 / max(e.width, e.height, 1)), w = max(Int(e.width * k), 16), h = max(Int(e.height * k), 16)
+        var made: CVPixelBuffer?
+        CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
+        guard let small = made else { return nil }
+        SceneRenderer.context.render(picture.moved(-e.minX, -e.minY).transformed(by: .init(scaleX: Double(w) / e.width, y: Double(h) / e.height)), to: small)
+        let copy = CIImage(cvPixelBuffer: small)
+        guard let mask = key == nil ? person(copy) : subject(copy) ?? person(copy) else { return nil }
+        let map = BodyMap.make(mask.transformed(by: .init(scaleX: e.width / Double(w), y: e.height / Double(h))).moved(e.minX, e.minY), e)
+        if let key { stills.setObject(map, forKey: "map\(key)" as NSString) }
+        return map
     }
 
     /// Decides once per clip what to keep, so preview and export always agree.
