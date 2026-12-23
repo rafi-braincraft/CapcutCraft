@@ -1,0 +1,234 @@
+import AVFoundation
+import CoreImage
+import Foundation
+import ImageIO
+import UIKit
+import UniformTypeIdentifiers
+
+nonisolated enum MediaKit {
+    // MARK: Import
+
+    /// Copies a file into the project and reads what the engine needs to know about it.
+    static func add(_ url: URL, to folder: URL, name: String? = nil) async throws -> MediaRef {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let ext = url.pathExtension.isEmpty ? "mov" : url.pathExtension.lowercased()
+        let file = "\(UUID().uuidString.prefix(12)).\(ext)"
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: url, to: folder.appendingPathComponent(file))
+        do {
+            return try await probe(file, in: folder, name: name ?? url.deletingPathExtension().lastPathComponent)
+        } catch {
+            try? FileManager.default.removeItem(at: folder.appendingPathComponent(file))
+            throw error
+        }
+    }
+
+    static func probe(_ file: String, in folder: URL, name: String) async throws -> MediaRef {
+        let url = folder.appendingPathComponent(file)
+        if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true {
+            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                  let w = p[kCGImagePropertyPixelWidth] as? Double, let h = p[kCGImagePropertyPixelHeight] as? Double else {
+                throw EngineError("That image can't be read.")
+            }
+            let turned = (p[kCGImagePropertyOrientation] as? Int ?? 1) >= 5
+            return MediaRef(kind: .image, file: file, name: name, width: turned ? h : w, height: turned ? w : h)
+        }
+        let asset = AVURLAsset(url: url)
+        let sound = try await asset.loadTracks(withMediaType: .audio).first
+        if let v = try await asset.loadTracks(withMediaType: .video).first {
+            let (size, m, range) = try await v.load(.naturalSize, .preferredTransform, .timeRange)
+            let r = CGRect(origin: .zero, size: size).applying(m)
+            return MediaRef(kind: .video, file: file, name: name, duration: range.duration.seconds, width: abs(r.width), height: abs(r.height),
+                            orientation: [m.a, m.b, m.c, m.d, m.tx, m.ty], hasAudio: sound != nil)
+        }
+        guard sound != nil else { throw EngineError("That file has no picture or sound the app can use.") }
+        return MediaRef(kind: .audio, file: file, name: name, duration: try await asset.load(.duration).seconds, hasAudio: true)
+    }
+
+    static func add(_ image: CGImage, to folder: URL, name: String) throws -> MediaRef {
+        let file = "\(UUID().uuidString.prefix(12)).png"
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try write(image, to: folder.appendingPathComponent(file), type: .png)
+        return MediaRef(kind: .image, file: file, name: name, width: Double(image.width), height: Double(image.height))
+    }
+
+    static func write(_ image: CGImage, to url: URL, type: UTType) throws {
+        guard let out = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else { throw EngineError("Couldn't save the image.") }
+        CGImageDestinationAddImage(out, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        guard CGImageDestinationFinalize(out) else { throw EngineError("Couldn't save the image.") }
+    }
+
+    static func extractAudio(_ file: String, in folder: URL, name: String) async throws -> MediaRef {
+        let asset = AVURLAsset(url: folder.appendingPathComponent(file))
+        guard try await !asset.loadTracks(withMediaType: .audio).isEmpty else { throw EngineError("This clip has no sound.") }
+        guard let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else { throw EngineError("Couldn't extract the sound.") }
+        let out = "\(UUID().uuidString.prefix(12)).m4a"
+        session.outputURL = folder.appendingPathComponent(out)
+        session.outputFileType = .m4a
+        await session.export()
+        guard session.status == .completed else { throw session.error ?? EngineError("Couldn't extract the sound.") }
+        return try await probe(out, in: folder, name: name)
+    }
+
+    // MARK: Generated video
+
+    private static let blankTask = Task<URL, Error> {
+        let url = URL.cachesDirectory.appendingPathComponent("blank-v1.mov")
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        let part = URL.cachesDirectory.appendingPathComponent("blank-\(UUID().uuidString).mov")
+        let writer = try await FrameWriter(url: part, size: CGSize(width: 64, height: 64), orientation: .identity)
+        for n in 0..<2 {
+            var b: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 64, 64, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:] as [String: Any]] as CFDictionary, &b)
+            if let b {
+                CVPixelBufferLockBaseAddress(b, [])
+                memset(CVPixelBufferGetBaseAddress(b), 0, CVPixelBufferGetDataSize(b))
+                CVPixelBufferUnlockBaseAddress(b, [])
+                try await writer.append(b, at: CMTime(value: Int64(n), timescale: 2))
+            }
+        }
+        try await writer.finish(at: CMTime(value: 1, timescale: 1))
+        try? FileManager.default.moveItem(at: part, to: url)
+        return url
+    }
+    static func blankVideo() async throws -> URL { try await blankTask.value }
+
+    /// Renders part of a video backwards, a second at a time so memory stays flat.
+    static func reverse(_ media: MediaRef, from start: Double, length: Double, in folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> MediaRef {
+        let asset = AVURLAsset(url: folder.appendingPathComponent(media.file))
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw EngineError("There's no video to reverse.") }
+        let (size, m) = try await track.load(.naturalSize, .preferredTransform)
+        let file = "\(UUID().uuidString.prefix(12)).mov"
+        let writer = try await FrameWriter(url: folder.appendingPathComponent(file), size: size, orientation: m)
+        var end = start + length
+        while end > start + 0.001 {
+            try Task.checkCancellation()
+            let from = max(start, end - 1)
+            let reader = try AVAssetReader(asset: asset)
+            reader.timeRange = CMTimeRange(start: cm(from), end: cm(end))
+            let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+            reader.add(out)
+            guard reader.startReading() else { throw reader.error ?? EngineError("Couldn't read the video.") }
+            var frames: [(CVPixelBuffer, Double)] = []
+            while let s = out.copyNextSampleBuffer() {
+                let t = s.presentationTimeStamp.seconds
+                if t >= from - 0.0005, t < end - 0.0005, let b = CMSampleBufferGetImageBuffer(s) { frames.append((b, t)) }
+            }
+            for (n, f) in frames.enumerated().reversed() {
+                // A frame's backwards start is where the next frame used to begin.
+                let next = n + 1 < frames.count ? frames[n + 1].1 : end
+                try await writer.append(f.0, at: cm(start + length - next))
+            }
+            end = from
+            progress((start + length - end) / length)
+        }
+        try await writer.finish(at: cm(length))
+        return try await probe(file, in: folder, name: media.name)
+    }
+
+    static func frame(_ media: MediaRef, at t: Double, in folder: URL) async throws -> CGImage {
+        let g = AVAssetImageGenerator(asset: AVURLAsset(url: folder.appendingPathComponent(media.file)))
+        g.appliesPreferredTrackTransform = true
+        g.requestedTimeToleranceBefore = .zero
+        g.requestedTimeToleranceAfter = cm(0.1)
+        return try await g.image(at: cm(min(t, max(media.duration - 0.05, 0)))).image
+    }
+}
+
+nonisolated final class FrameWriter: @unchecked Sendable {
+    private let writer: AVAssetWriter, input: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor
+    private var last = CMTime.negativeInfinity
+
+    init(url: URL, size: CGSize, orientation: CGAffineTransform) async throws {
+        writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height,
+            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(200_000, Int(size.width * size.height * 6)), AVVideoMaxKeyFrameIntervalDurationKey: 0.5]])
+        input.transform = orientation
+        input.expectsMediaDataInRealTime = false
+        adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? EngineError("Couldn't write video.") }
+        writer.startSession(atSourceTime: .zero)
+    }
+    func append(_ b: CVPixelBuffer, at t: CMTime) async throws {
+        guard t > last else { return }
+        while !input.isReadyForMoreMediaData {
+            guard writer.status == .writing else { break }
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        guard adaptor.append(b, withPresentationTime: t) else { throw writer.error ?? EngineError("Couldn't write video.") }
+        last = t
+    }
+    func finish(at end: CMTime) async throws {
+        input.markAsFinished()
+        writer.endSession(atSourceTime: end)
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? EngineError("Couldn't finish the video.") }
+    }
+}
+
+/// Filmstrip thumbnails and waveforms for the timeline.
+@Observable final class MediaPreviews {
+    private(set) var version = 0
+    @ObservationIgnored private var thumbs: [String: CGImage] = [:]
+    @ObservationIgnored private var waves: [String: [Float]] = [:]
+    @ObservationIgnored private var pending: Set<String> = []
+    @ObservationIgnored private var generators: [String: AVAssetImageGenerator] = [:]
+    let folder: URL
+
+    init(folder: URL) { self.folder = folder }
+
+    func thumb(_ media: MediaRef, at t: Double) -> CGImage? {
+        let slot = media.kind == .image ? 0 : (max(t, 0) * 2).rounded(.down) / 2
+        let key = "\(media.file)@\(slot)"
+        if let hit = thumbs[key] { return hit }
+        guard pending.count < 40, pending.insert(key).inserted else { return nil }
+        let url = folder.appendingPathComponent(media.file)
+        if media.kind == .image {
+            Task {
+                let image = await Task.detached { () -> CGImage? in
+                    guard let s = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+                    return CGImageSourceCreateThumbnailAtIndex(s, 0, [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                        kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 200] as CFDictionary)
+                }.value
+                store(image, key)
+            }
+        } else {
+            let g = generators[media.file] ?? {
+                let g = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                g.appliesPreferredTrackTransform = true
+                g.maximumSize = CGSize(width: 200, height: 200)
+                g.requestedTimeToleranceBefore = cm(0.4)
+                g.requestedTimeToleranceAfter = cm(0.4)
+                generators[media.file] = g
+                return g
+            }()
+            Task { store(try? await g.image(at: cm(slot)).image, key) }
+        }
+        return nil
+    }
+
+    private func store(_ image: CGImage?, _ key: String) {
+        pending.remove(key)
+        guard let image else { return }
+        if thumbs.count > 600 { thumbs.removeAll() }
+        thumbs[key] = image
+        version += 1
+    }
+
+    /// Peaks at 40 per second.
+    func wave(_ media: MediaRef) -> [Float]? {
+        if let hit = waves[media.file] { return hit }
+        guard pending.insert("w" + media.file).inserted else { return nil }
+        let url = folder.appendingPathComponent(media.file)
+        Task {
+            waves[media.file] = (try? await AudioLab.samples(url, rate: 8000)).map { AudioLab.peaks($0, per: 200) } ?? []
+            version += 1
+        }
+        return nil
+    }
+}
