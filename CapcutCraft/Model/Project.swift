@@ -132,35 +132,111 @@ nonisolated extension Placeable {
     }
 }
 
+/// Every slider of the Adjust tool. The raw value is what a project stores.
 nonisolated enum AdjustKey: String, CaseIterable, Codable, Sendable {
-    case exposure, brightness, contrast, saturation, vibrance, temperature, tint, hue
-    case highlights, shadows, fade, clarity, sharpen, vignette, grain
-    var title: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
-    var icon: String {
+    case exposure, brightness, contrast, highlights, shadows, blackPoint, fade, brilliance, pushPull, cleanup
+    case temperature, tint, saturation, vibrance, colorDensity, hue, skinTone, hdr
+    case gaussianBlur, mist, vignetteBlur, zoomBlur, radialBlur, directionalBlur
+    case vignette, grain, glow, dust, vintage, pixelation
+    case sharpen, unsharp, clarity, midtoneDetails, dehaze
+    case aberration, rgb, fisheye
+    case blurAmount, focusPoint, focusRange, popAndFade, cinematicSplit, studioFocus, subjectGlow, flashGlow
+
+    enum Group: String, CaseIterable, Sendable {
+        case light = "Light", color = "Colour", blur = "Blur", effects = "Effects", detail = "Detail", optics = "Optics", depth = "Depth"
+        var icon: String {
+            switch self {
+            case .light: "sun.max"
+            case .color: "thermometer.medium"
+            case .blur: "drop.halffull"
+            case .effects: "sparkles"
+            case .detail: "triangle"
+            case .optics: "camera.aperture"
+            case .depth: "person.and.background.dotted"
+            }
+        }
+        var keys: [AdjustKey] { AdjustKey.allCases.filter { $0.about.group == self } }
+    }
+
+    /// Title, icon, group, and whether the slider goes both ways.
+    var about: (title: String, icon: String, group: Group, signed: Bool) {
         switch self {
-        case .exposure: "plusminus.circle"
-        case .brightness: "sun.max"
-        case .contrast: "circle.lefthalf.filled"
-        case .saturation: "drop.halffull"
-        case .vibrance: "drop"
-        case .temperature: "thermometer.medium"
-        case .tint: "paintbrush"
-        case .hue: "paintpalette"
-        case .highlights: "circle.tophalf.filled"
-        case .shadows: "circle.bottomhalf.filled"
-        case .fade: "smoke"
-        case .clarity: "aqi.medium"
-        case .sharpen: "triangle"
-        case .vignette: "circle.dashed"
-        case .grain: "circle.grid.3x3"
+        case .exposure: ("Exposure", "plusminus.circle", .light, true)
+        case .brightness: ("Brightness", "sun.max", .light, true)
+        case .contrast: ("Contrast", "circle.lefthalf.filled", .light, true)
+        case .highlights: ("Highlights", "circle.tophalf.filled", .light, true)
+        case .shadows: ("Shadows", "circle.bottomhalf.filled", .light, true)
+        case .blackPoint: ("Black point", "circle.fill", .light, true)
+        case .fade: ("Fade", "smoke", .light, false)
+        case .brilliance: ("Brilliance", "sparkles", .light, true)
+        case .pushPull: ("Push and pull", "arrow.left.arrow.right", .light, true)
+        case .cleanup: ("Clean tones", "wand.and.stars", .light, false)
+        case .temperature: ("Temperature", "thermometer.medium", .color, true)
+        case .tint: ("Tint", "paintbrush", .color, true)
+        case .saturation: ("Saturation", "drop.halffull", .color, true)
+        case .vibrance: ("Vibrance", "drop", .color, true)
+        case .colorDensity: ("Density", "drop.fill", .color, false)
+        case .hue: ("Hue", "paintpalette", .color, true)
+        case .skinTone: ("Skin tone", "face.smiling", .color, true)
+        case .hdr: ("HDR", "sun.max.trianglebadge.exclamationmark", .color, false)
+        case .gaussianBlur: ("Blur", "drop.halffull", .blur, false)
+        case .mist: ("Mist", "cloud.fog", .blur, false)
+        case .vignetteBlur: ("Edge blur", "circle.dashed", .blur, false)
+        case .zoomBlur: ("Zoom blur", "scope", .blur, false)
+        case .radialBlur: ("Spin blur", "tornado", .blur, false)
+        case .directionalBlur: ("Motion blur", "wind", .blur, false)
+        case .vignette: ("Vignette", "circle.dashed", .effects, false)
+        case .grain: ("Grain", "circle.grid.3x3", .effects, false)
+        case .glow: ("Glow", "sparkle", .effects, false)
+        case .dust: ("Dust", "aqi.low", .effects, true)
+        case .vintage: ("Vintage", "film", .effects, false)
+        case .pixelation: ("Pixels", "squareshape.split.3x3", .effects, false)
+        case .sharpen: ("Sharpen", "triangle", .detail, false)
+        case .unsharp: ("Structure", "diamond", .detail, false)
+        case .clarity: ("Clarity", "aqi.medium", .detail, true)
+        case .midtoneDetails: ("Texture", "circle.grid.cross", .detail, true)
+        case .dehaze: ("Dehaze", "sun.haze", .detail, true)
+        case .aberration: ("Fringing", "camera.metering.center.weighted", .optics, false)
+        case .rgb: ("Colour shift", "rectangle.split.3x1", .optics, false)
+        case .fisheye: ("Lens bend", "circle.circle", .optics, true)
+        case .blurAmount: ("Lens blur", "camera.aperture", .depth, false)
+        case .focusPoint: ("Focus point", "viewfinder", .depth, false)
+        case .focusRange: ("Focus range", "square.stack.3d.down.right", .depth, false)
+        case .popAndFade: ("Pop and fade", "person.and.background.dotted", .depth, false)
+        case .cinematicSplit: ("Split tone", "theatermasks", .depth, false)
+        case .studioFocus: ("Studio", "person.crop.rectangle", .depth, false)
+        case .subjectGlow: ("Subject glow", "rays", .depth, false)
+        case .flashGlow: ("Flash", "bolt", .depth, false)
         }
     }
-    var isPositiveOnly: Bool { [.fade, .sharpen, .vignette, .grain].contains(self) }
+    var title: String { about.title }
+    var icon: String { about.icon }
+    var isPositiveOnly: Bool { !about.signed }
+    /// Where the slider does nothing by itself.
+    var neutral: Double { self == .focusPoint ? 0.5 : self == .focusRange ? 0.2 : 0 }
+    /// Tells near from far, so it needs somebody or something that stands out.
+    var needsDepth: Bool { about.group == .depth }
 }
 
 nonisolated struct HSLShift: Codable, Hashable, Sendable {
     var hue = 0.0, saturation = 0.0, lightness = 0.0
     var isZero: Bool { hue == 0 && saturation == 0 && lightness == 0 }
+}
+
+/// A colour mixed into part of the brightness range.
+nonisolated struct ColorPush: Codable, Hashable, Sendable {
+    /// Once around the wheel from 0 to 1.
+    var hue = 0.0
+    var strength = 0.0
+    /// Darker or brighter, from -1 to 1.
+    var light = 0.0
+    var isZero: Bool { strength < 0.005 && abs(light) < 0.005 }
+}
+
+/// The opening of the lens that Lens blur imitates. Out-of-focus lights take its shape.
+nonisolated enum LensShape: String, Codable, CaseIterable, Sendable {
+    case circle, bubble, blades, ring, oval
+    var title: String { self == .blades ? "5-blade" : rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
 }
 
 nonisolated struct Adjustments: Codable, Hashable, Sendable {
@@ -169,14 +245,21 @@ nonisolated struct Adjustments: Codable, Hashable, Sendable {
     var hsl = Array(repeating: HSLShift(), count: 8)
     /// Output level at input 0, 0.25, 0.5, 0.75 and 1.
     var curve: [Double] = [0, 0.25, 0.5, 0.75, 1]
+    // Optional so older projects still open.
+    /// Colours for the shadows, the middle and the highlights.
+    var grade: [ColorPush]?
+    var lens: LensShape?
+    /// Black and white. The colours still decide how bright each part gets.
+    var mono: Bool?
 
     subscript(_ key: AdjustKey) -> Double {
-        get { values[key.rawValue] ?? 0 }
-        set { values[key.rawValue] = abs(newValue) < 0.005 ? nil : newValue }
+        get { values[key.rawValue] ?? key.neutral }
+        set { values[key.rawValue] = abs(newValue - key.neutral) < 0.005 ? nil : newValue }
     }
     var hasHSL: Bool { hsl.contains { !$0.isZero } }
     var hasCurve: Bool { curve != [0, 0.25, 0.5, 0.75, 1] }
-    var isIdentity: Bool { values.isEmpty && !hasHSL && !hasCurve }
+    var hasGrade: Bool { grade?.contains { !$0.isZero } == true }
+    var isIdentity: Bool { values.isEmpty && !hasHSL && !hasCurve && !hasGrade && mono != true }
 }
 
 nonisolated enum MaskShape: String, Codable, CaseIterable, Sendable {
@@ -223,7 +306,7 @@ nonisolated enum BlendMode: String, Codable, CaseIterable, Sendable {
         case .exclusion: "CIExclusionBlendMode"
         case .luminosity: "CILuminosityBlendMode"
         case .color: "CIColorBlendMode"
-        case .plusLighter: "CIAdditionCompositing"
+        case .plusLighter: "CILinearDodgeBlendMode"
         }
     }
 }
@@ -232,6 +315,82 @@ nonisolated struct ChromaKey: Codable, Hashable, Sendable {
     var color = RGBA(r: 0.1, g: 0.8, b: 0.2)
     var strength = 0.35
     var softness = 0.15
+}
+
+/// Retouching for faces. Everything works on the faces found in the picture and leaves the rest alone.
+nonisolated enum BeautyKey: String, CaseIterable, Codable, Sendable {
+    case smooth, evenTone, matte, brighten, teeth, eyes, eyeColor, slim, enlargeEyes, nose
+    var title: String {
+        switch self {
+        case .smooth: "Smooth"
+        case .evenTone: "Even tone"
+        case .matte: "Matte"
+        case .brighten: "Brighten"
+        case .teeth: "Teeth"
+        case .eyes: "Eyes"
+        case .eyeColor: "Eye colour"
+        case .slim: "Face"
+        case .enlargeEyes: "Eye size"
+        case .nose: "Nose"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .smooth: "wand.and.stars"
+        case .evenTone: "circle.lefthalf.filled"
+        case .matte: "circle.dashed"
+        case .brighten: "sun.min"
+        case .teeth: "mouth"
+        case .eyes: "eye"
+        case .eyeColor: "eye.circle"
+        case .slim: "face.smiling"
+        case .enlargeEyes: "eyes"
+        case .nose: "nose"
+        }
+    }
+    /// Shape tools go both ways.
+    var isPositiveOnly: Bool { ![.slim, .enlargeEyes, .nose].contains(self) }
+}
+
+nonisolated struct Beauty: Codable, Hashable, Sendable {
+    var values: [String: Double] = [:]
+    /// The colour for eyes, once around the wheel from 0 to 1.
+    var eyeHue = 0.58
+    subscript(_ key: BeautyKey) -> Double {
+        get { values[key.rawValue] ?? 0 }
+        set { values[key.rawValue] = abs(newValue) < 0.005 ? nil : newValue }
+    }
+    var isIdentity: Bool { values.isEmpty }
+}
+
+/// One finger's path over the picture.
+nonisolated struct BrushStroke: Codable, Hashable, Sendable {
+    /// Fractions of the canvas, from the top left.
+    var points: [CGPoint]
+    /// Fraction of the canvas's short side.
+    var width: Double
+    var erase = false
+}
+
+/// The part of the picture a local adjustment works on.
+nonisolated struct AreaMask: Codable, Hashable, Sendable {
+    enum Kind: String, Codable, CaseIterable, Sendable {
+        case subject, background, circle, gradient, brush
+        var title: String { rawValue.prefix(1).uppercased() + rawValue.dropFirst() }
+        var icon: String {
+            switch self {
+            case .subject: "person.fill"
+            case .background: "person.crop.rectangle"
+            case .circle: "circle.dashed"
+            case .gradient: "square.tophalf.filled"
+            case .brush: "paintbrush.pointed.fill"
+            }
+        }
+    }
+    var kind: Kind
+    /// `size` is where the change ends, `feather` how much of that is the way there.
+    var shape = MaskSettings(size: 0.9, feather: 0.5)
+    var strokes: [BrushStroke] = []
 }
 
 /// Speeds at evenly spaced points through the source range.
@@ -324,8 +483,18 @@ nonisolated struct Clip: Codable, Hashable, Sendable, Identifiable, Placeable {
     var transition: TransitionRef?
     /// Set while `media` is a reversed render; holds what to restore.
     var forward: ForwardSource?
+    // Optional so older projects still open.
+    /// Quarter turns clockwise. They come before the crop.
+    var turns: Int?
+    /// Degrees clockwise. The picture is enlarged so it still fills its frame.
+    var straighten: Double?
+    var beauty: Beauty?
+    /// Photos only: the picture as it came, once something was erased from it.
+    var original: MediaRef?
 
     var isImage: Bool { media.kind == .image }
+    /// The source's size after its quarter turns. `crop` counts in it.
+    var upright: CGSize { (turns ?? 0) % 2 == 0 ? CGSize(width: media.width, height: media.height) : CGSize(width: media.height, height: media.width) }
 
     var duration: Double {
         if isImage { return sourceDuration }
@@ -465,6 +634,8 @@ nonisolated struct EffectItem: Codable, Hashable, Sendable, Identifiable {
     var tuning: EffectTuning?
     /// Covers the whole project, however long it gets.
     var whole: Bool?
+    /// Looks and adjustments only: the part of the picture they change. Nil is all of it.
+    var area: AreaMask?
     var end: Double { start + duration }
 }
 
@@ -522,7 +693,7 @@ nonisolated struct Project: Codable, Hashable, Sendable, Identifiable {
         guard let c = clips.first ?? overlays.first else { return 9.0 / 16 }
         // Panoramas and long screenshots keep their shape. Video stops earlier, where encoders do.
         let limit = isPhoto ? 12.0 : 5
-        return min(max(c.media.aspect * c.crop[2] / max(c.crop[3], 0.01), 1 / limit), limit)
+        return min(max(c.upright.width / max(c.upright.height, 1) * c.crop[2] / max(c.crop[3], 0.01), 1 / limit), limit)
     }
 
     /// Canvas size with the shorter side equal to `short`, rounded to even pixels.
@@ -537,7 +708,7 @@ nonisolated struct Project: Codable, Hashable, Sendable, Identifiable {
     var photoSide: Int? {
         guard isPhoto, let c = clips.first, c.isImage else { return nil }
         let k = min(1, MediaRef.mostPixels(c.media.width, c.media.height) / max(c.media.width, c.media.height, 1))
-        return Int((min(c.media.width * c.crop[2], c.media.height * c.crop[3]) * k / 2).rounded(.down)) * 2
+        return Int((min(c.upright.width * c.crop[2], c.upright.height * c.crop[3]) * k / 2).rounded(.down)) * 2
     }
 
     /// The project as the timeline draws it: timing, order and names, without positions, colours or styles.
@@ -592,7 +763,7 @@ nonisolated struct Project: Codable, Hashable, Sendable, Identifiable {
 
     var mediaFiles: Set<String> {
         var s = Set(clips.map(\.media.file)).union(overlays.map(\.media.file)).union(audios.map(\.media.file))
-        for c in clips + overlays { if let f = c.forward { s.insert(f.media.file) } }
+        for c in clips + overlays { s.formUnion([c.forward?.media.file, c.original?.file].compactMap { $0 }) }
         return s
     }
 

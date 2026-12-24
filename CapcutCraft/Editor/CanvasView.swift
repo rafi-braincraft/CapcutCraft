@@ -17,11 +17,17 @@ struct PlayerSurface: UIViewRepresentable {
 
 struct CanvasView: View {
     @Bindable var model: EditorModel
-    @State private var base: Transform2D?
-    @State private var guides: (x: Bool, y: Bool) = (false, false)
-    @State private var focusBase: [Double]?
+    @Bindable var desk: PhotoDesk
 
     var body: some View {
+        ZStack(alignment: .top) {
+            // While it plays the finished picture is on show, so a crop can be judged in motion.
+            if model.panel == .crop, !model.playing, let c = model.selectedClip { ClipCrop(model: model, desk: desk, clip: c).padding(.horizontal, -8) } else { picture }
+            if let t = desk.pointing?.hint ?? desk.note { Text(t).font(.footnote.weight(.medium)).padding(.horizontal, 14).frame(height: 32).background(.black.opacity(0.7), in: .capsule).padding(.top, 12).allowsHitTesting(false) }
+        }
+    }
+
+    private var picture: some View {
         GeometryReader { geo in
             let a = model.project.aspect, box = geo.size
             let size = box.width / max(box.height, 1) > a ? CGSize(width: box.height * a, height: box.height) : CGSize(width: box.width, height: box.width / a)
@@ -29,30 +35,56 @@ struct CanvasView: View {
                 if model.usesPump {
                     if let f = model.frame { Image(decorative: f, scale: 1).resizable().frame(width: size.width, height: size.height) } else { Color.black }
                 } else { PlayerSurface(player: model.player).frame(width: size.width, height: size.height) }
-                if guides.x { Rectangle().fill(Theme.accent).frame(width: 1, height: size.height) }
-                if guides.y { Rectangle().fill(Theme.accent).frame(width: size.width, height: 1) }
-                if !model.playing, let item = model.placeable, visible { outline(item, size) }
-                if model.panel == .effects, let e = model.selectedEffect, e.kind == .effect, EffectTemplates.uses(EffectTemplates.steps(e.name, mix: e.tuning?.layers)).contains("p") { focus(e, size) }
+                if model.panel == .adjust, desk.maskPage == .depth, let a = model.selectedArea?.area, a.kind == .circle || a.kind == .gradient {
+                    AreaHandles(area: a, size: size) { k, f in model.editEffect(k) { e in if var a = e.area { f(&a.shape); e.area = a } } } moving: { model.pause() }
+                } else {
+                    CanvasHandles(model: model, size: size) { p in
+                        guard desk.pointing != nil else { return false }
+                        desk.point(at: CGPoint(x: p.x / size.width, y: p.y / size.height), model)
+                        return true
+                    }
+                }
             }
             .frame(width: size.width, height: size.height)
             .probe("picture")
-            .contentShape(.rect)
-            .gesture(drag(size))
-            .simultaneousGesture(MagnifyGesture()
-                .onChanged { v in begin(); model.place("scale") { $0.scale = min(max(base!.scale * v.magnification, 0.05), 12) } }
-                .onEnded { _ in end() })
-            .simultaneousGesture(RotateGesture()
-                .onChanged { v in
-                    begin()
-                    var d = base!.rotation + v.rotation.degrees
-                    let near = (d / 90).rounded() * 90
-                    if abs(d - near) < 4 { d = near }
-                    model.place("scale") { $0.rotation = d }
-                }
-                .onEnded { _ in end() })
-            .onTapGesture { p in pick(p, size) }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+}
+
+/// Everything over the picture: the frame of what is selected, guides, and the fingers that move it.
+struct CanvasHandles: View {
+    @Bindable var model: EditorModel
+    let size: CGSize
+    /// Whether a tap was meant for something else than choosing what lies under it.
+    var taken: (CGPoint) -> Bool = { _ in false }
+    @State private var base: Transform2D?
+    @State private var guides: (x: Bool, y: Bool) = (false, false)
+    @State private var focusBase: [Double]?
+
+    var body: some View {
+        ZStack {
+            if guides.x { Rectangle().fill(Theme.accent).frame(width: 1, height: size.height) }
+            if guides.y { Rectangle().fill(Theme.accent).frame(width: size.width, height: 1) }
+            if !model.playing, let item = model.placeable, visible { outline(item, size) }
+            if model.panel == .effects || model.isPhoto, let e = model.selectedEffect, e.kind == .effect, EffectTemplates.uses(EffectTemplates.steps(e.name, mix: e.tuning?.layers)).contains("p") { focus(e, size) }
+        }
+        .frame(width: size.width, height: size.height)
+        .contentShape(.rect)
+        .gesture(drag(size))
+        .simultaneousGesture(MagnifyGesture()
+            .onChanged { v in begin(); model.place("scale") { $0.scale = min(max(base!.scale * v.magnification, 0.05), 12) } }
+            .onEnded { _ in end() })
+        .simultaneousGesture(RotateGesture()
+            .onChanged { v in
+                begin()
+                var d = base!.rotation + v.rotation.degrees
+                let near = (d / 90).rounded() * 90
+                if abs(d - near) < 4 { d = near }
+                model.place("scale") { $0.rotation = d }
+            }
+            .onEnded { _ in end() })
+        .onTapGesture { p in if !taken(p) { model.pick(p, size) } }
     }
 
     /// The point an effect is centred on.
@@ -93,18 +125,8 @@ struct CanvasView: View {
             .onEnded { _ in end() }
     }
 
-    private func extent(_ item: any Placeable, _ size: CGSize) -> CGSize {
-        if let c = item as? Clip { return SceneRenderer.fitSize(c, in: size) }
-        if let t = item as? TextItem {
-            // Measured at a fixed size so the text cache is reused between layouts.
-            let ref = model.project.size(short: 720), s = TextRenderer.size(t, canvas: ref)
-            return CGSize(width: s.width * size.width / ref.width, height: s.height * size.height / ref.height)
-        }
-        return .zero
-    }
-
     private func outline(_ item: any Placeable, _ size: CGSize) -> some View {
-        let t = item.transform(at: model.localTime), e = extent(item, size)
+        let t = item.transform(at: model.localTime), e = model.extent(item, size)
         let w = max(e.width * t.scale, 20), h = max(e.height * t.scale, 20)
         return Rectangle().strokeBorder(.white, lineWidth: 1.5)
             .frame(width: w, height: h)
@@ -135,9 +157,23 @@ struct CanvasView: View {
             .rotationEffect(.degrees(t.rotation))
             .offset(x: t.x * size.width, y: t.y * size.height)
     }
+}
 
-    private func pick(_ p: CGPoint, _ size: CGSize) {
-        let now = model.playhead, project = model.project
+extension EditorModel {
+    /// How large an item is on a canvas of `size`, before its own scale.
+    func extent(_ item: any Placeable, _ size: CGSize) -> CGSize {
+        if let c = item as? Clip { return SceneRenderer.fitSize(c, in: size) }
+        if let t = item as? TextItem {
+            // Measured at a fixed size so the text cache is reused between layouts.
+            let ref = project.size(short: 720), s = TextRenderer.size(t, canvas: ref)
+            return CGSize(width: s.width * size.width / ref.width, height: s.height * size.height / ref.height)
+        }
+        return .zero
+    }
+
+    /// Selects whatever lies under a finger, topmost first.
+    func pick(_ p: CGPoint, _ size: CGSize) {
+        let now = playhead, project = project
         func hit(_ item: any Placeable, _ start: Double) -> Bool {
             let t = item.transform(at: now - start), e = extent(item, size), r = -t.rotation * .pi / 180
             let dx = p.x - size.width * (0.5 + t.x), dy = p.y - size.height * (0.5 + t.y)
@@ -145,16 +181,16 @@ struct CanvasView: View {
             return abs(x) <= max(e.width * t.scale / 2, 22) && abs(y) <= max(e.height * t.scale / 2, 22)
         }
         for i in project.texts.sorted(by: { $0.lane > $1.lane }) where now >= i.start && now <= i.end && hit(i, i.start) {
-            if model.selection == .text(i.id) { model.panel = .text } else { model.selection = .text(i.id); model.panel = nil }
+            if selection == .text(i.id) { panel = .text } else { selection = .text(i.id); panel = nil }
             return
         }
         for o in project.overlays.sorted(by: { $0.lane > $1.lane }) where now >= o.start && now <= o.start + o.duration && hit(o, o.start) {
-            model.selection = .overlay(o.id); model.panel = nil
+            selection = .overlay(o.id); panel = nil
             return
         }
         if let c = project.placed.last(where: { now >= $0.start && now <= $0.end }), hit(c.clip, c.start) {
-            model.selection = model.selection == .clip(c.clip.id) && !project.isPhoto ? nil : .clip(c.clip.id)
-        } else { model.selection = nil }
-        model.panel = nil
+            selection = selection == .clip(c.clip.id) && !project.isPhoto ? nil : .clip(c.clip.id)
+        } else { selection = nil }
+        panel = nil
     }
 }

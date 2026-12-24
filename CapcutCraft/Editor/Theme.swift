@@ -3,6 +3,8 @@ import SwiftUI
 enum Theme {
     static let accent = Color(red: 1, green: 0.48, blue: 0.27)
     static let back = Color(red: 0.055, green: 0.06, blue: 0.075)
+    /// The same, for pictures drawn without SwiftUI.
+    nonisolated static let ground = RGBA(r: 0.055, g: 0.06, b: 0.075)
     static let raised = Color(red: 0.105, green: 0.113, blue: 0.137)
     static let line = Color.white.opacity(0.09)
     static let dim = Color.white.opacity(0.58)
@@ -23,13 +25,22 @@ struct SliderRow: View {
     var value: Double
     var range: ClosedRange<Double>
     var reset: Double? = nil
+    /// Shows what each end does, such as blue to yellow.
+    var colors: [Color] = []
     var format: (Double) -> String = { "\(Int(($0 * 100).rounded()))" }
     var set: (Double) -> Void
+    @Environment(\.ringSliders) private var rings
 
-    var body: some View {
+    @ViewBuilder var body: some View {
+        if rings { RingSlider(title: title, value: value, range: range, neutral: reset ?? range.lowerBound, colors: colors, format: format, set: set) } else { plain }
+    }
+
+    private var plain: some View {
         HStack(spacing: 12) {
-            Text(title).font(.caption).foregroundStyle(Theme.dim).frame(width: 78, alignment: .leading)
+            Text(title).font(.caption).foregroundStyle(Theme.dim).lineLimit(2).minimumScaleFactor(0.85).frame(width: 78, alignment: .leading)
             Slider(value: Binding(get: { min(max(value, range.lowerBound), range.upperBound) }, set: set), in: range)
+                .tint(colors.isEmpty ? Theme.accent : .clear)
+                .background { if !colors.isEmpty { Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)).frame(height: 5).padding(.horizontal, 2) } }
                 .accessibilityLabel(title)
                 .accessibilityValue(format(value))
             Text(format(value)).font(.caption.monospacedDigit()).frame(width: 46, alignment: .trailing)
@@ -149,11 +160,23 @@ final class Ticker: NSObject {
     }
 }
 
+#if DEBUG
+private struct Probe: ViewModifier {
+    let name: String
+    @State private var id = UUID()
+    func body(content: Content) -> some View {
+        content.onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { SelfTest.frames[name] = $0; SelfTest.owners[name] = id }
+            // Another view may have taken over the name by now.
+            .onDisappear { if SelfTest.owners[name] == id { SelfTest.frames[name] = nil } }
+    }
+}
+#endif
+
 extension View {
     /// Reports a view's frame to the layout check. Does nothing in release builds.
     @ViewBuilder func probe(_ name: String) -> some View {
         #if DEBUG
-        onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { SelfTest.frames[name] = $0 }
+        modifier(Probe(name: name))
         #else
         self
         #endif

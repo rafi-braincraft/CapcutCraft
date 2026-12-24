@@ -6,12 +6,11 @@ import UniformTypeIdentifiers
 
 struct PanelView: View {
     @Bindable var model: EditorModel
+    @Bindable var desk: PhotoDesk
     let panel: Panel
     var room = 800.0
     @State private var group = 0
     @State private var draft = ""
-    @State private var adjustKey = AdjustKey.exposure
-    @State private var band = 0
     @State private var picked: Set<Int> = []
     @State private var locale = Locale.current.identifier
     @State private var voice: String?
@@ -23,19 +22,37 @@ struct PanelView: View {
     @FocusState private var typing: Bool
 
     var body: some View {
+        Group {
+            // Curves, wheels and lenses take the panel until they are closed with a cross or a tick.
+            if panel == .adjust, let s = desk.sub { PhotoSubView(model: model, desk: desk, sub: s).id(s) } else { main }
+        }
+        .frame(height: Self.height(panel, room))
+        .background(Theme.raised.opacity(0.55))
+        .fileImporter(isPresented: $importingFont, allowedContentTypes: [.font], allowsMultipleSelection: true, onCompletion: addFonts)
+        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
+    }
+
+    private var main: some View {
         VStack(spacing: 8) {
-            HStack {
-                Text(title).font(.subheadline.weight(.semibold))
-                Spacer()
+            HStack(spacing: 6) {
+                if panel == .adjust { ClipPages(model: model, desk: desk) } else {
+                    Text(title).font(.subheadline.weight(.semibold)).padding(.leading, 16)
+                    Spacer()
+                    if panel == .styles, model.project.clips.count > 1, case .clip = model.selection { Chip(title: "Use on all clips", on: false) { model.styleAll() } }
+                }
                 Button { typing = false; model.panel = nil; if model.project.isPhoto, model.selection == nil { model.selection = model.project.clips.first.map { .clip($0.id) } } } label: {
                     Image(systemName: "checkmark").font(.body.bold()).frame(width: 48, height: 40)
                 }.buttonStyle(.plain).accessibilityLabel("Done")
             }
-            .padding(.leading, 16).padding(.trailing, 6)
+            .padding(.trailing, 6)
             // As an overlay the content is measured once, at its real size. Inside the stack it was measured several times.
-            Color.clear.overlay {
+            Color.clear.overlay(alignment: .top) {
                 switch panel {
                 case .effects: EffectsPanel(model: model)
+                case .adjust: ClipAdjust(model: model, desk: desk)
+                case .styles: StylesPanel(model: model)
+                case .retouch: RetouchPanel(model: model)
+                case .crop: crop
                 case .transition(let id): TransitionPanel(model: model, id: id)
                 default:
                     ScrollView(.vertical, showsIndicators: false) {
@@ -45,20 +62,20 @@ struct PanelView: View {
                 }
             }
         }
-        .frame(height: panel.isLibrary ? min(372, room * 0.46) : min(panel == .transcript || panel == .textStyle || panel == .designs ? 330 : 262, room * 0.42))
-        .background(Theme.raised.opacity(0.55))
-        .fileImporter(isPresented: $importingFont, allowedContentTypes: [.font], allowsMultipleSelection: true, onCompletion: addFonts)
-        .overlay(alignment: .top) { Theme.line.frame(height: 1) }
     }
+
+    static func height(_ p: Panel, _ room: Double) -> Double { p.isLibrary ? min(372, room * 0.46) : min([.transcript, .textStyle, .designs].contains(p) ? 330 : [.adjust, .retouch].contains(p) ? 300 : 262, room * 0.42) }
 
     private var title: String {
         switch panel {
         case .canvas: "Canvas"
         case .background: "Background"
         case .effects: "Effects"
+        case .styles: "Styles"
         case .looks: "Looks"
-        case .adjust, .hsl, .curves: "Adjust"
-        case .text: "Text"
+        case .adjust: "Adjust"
+        case .retouch: "Retouch"
+        case .text: model.selectedText?.isSticker == true ? "Sticker" : "Text"
         case .textStyle: "Text style"
         case .stickers: "Stickers"
         case .designs: "Text templates"
@@ -86,7 +103,6 @@ struct PanelView: View {
         case .canvas: canvas
         case .background: background
         case .looks: looks
-        case .adjust, .hsl, .curves: adjust
         case .text: text
         case .textStyle: if let t = model.selectedText { style(t.style) { k, f in model.editText(k) { f(&$0.style) } } }
         case .stickers: stickers
@@ -101,7 +117,6 @@ struct PanelView: View {
         case .mask: mask
         case .blend: blend
         case .chroma: chroma
-        case .crop: crop
         case .transform: transform
         case .keyframes: keyframes
         case .voice:
@@ -109,7 +124,7 @@ struct PanelView: View {
                 Flow(spacing: 8) { ForEach(AudioLab.voices, id: \.self) { n in Chip(title: n, on: model.selectedAudio?.voice == n) { model.applyVoice(n) } } }
                 Text("Effects stack. Use undo to go back.").font(.caption).foregroundStyle(Theme.dim)
             }
-        case .effects, .transition, .layer: EmptyView()
+        case .effects, .transition, .layer, .adjust, .styles, .retouch, .crop: EmptyView()
         }
     }
 
@@ -165,52 +180,9 @@ struct PanelView: View {
                     }
                 }
             }
-            if clip != nil, !model.project.isPhoto, model.project.clips.count > 1, clip?.look != nil {
+            if clip != nil, model.project.clips.count > 1, clip?.look != nil {
                 Button("Apply to all clips") { let l = clip?.look, a = clip?.lookAmount ?? 1; model.change { p in for i in p.clips.indices { p.clips[i].look = l; p.clips[i].lookAmount = a } } }
                     .font(.footnote.weight(.medium)).tint(Theme.accent).frame(minHeight: 36)
-            }
-        }
-    }
-
-    private var adjustments: Adjustments { model.selectedClip?.adjust ?? model.selectedEffect?.adjust ?? Adjustments() }
-    private func setAdjust(_ key: String?, _ f: (inout Adjustments) -> Void) {
-        if model.selectedClip != nil { model.editClip(key) { f(&$0.adjust) } } else { model.editEffect(key) { f(&$0.adjust) } }
-    }
-
-    private var adjust: some View {
-        let a = adjustments
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Picker("Section", selection: $tab) { Text("Basic").tag(0); Text("Colours").tag(1); Text("Curve").tag(2) }.pickerStyle(.segmented).probe("row tabs")
-                Button("Reset") { setAdjust(nil) { $0 = Adjustments() } }.font(.footnote).tint(Theme.accent).disabled(a.isIdentity)
-            }
-            if tab == 0 {
-                SliderRow(title: adjustKey.title, value: a[adjustKey], range: adjustKey.isPositiveOnly ? 0...1 : -1...1, reset: 0) { v in setAdjust(adjustKey.rawValue) { $0[adjustKey] = v } }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 66))], spacing: 8) {
-                    ForEach(AdjustKey.allCases, id: \.self) { k in
-                        Button { adjustKey = k } label: {
-                            VStack(spacing: 4) {
-                                Image(systemName: k.icon).font(.system(size: 18)).frame(height: 24)
-                                Text(k.title).font(.caption2).lineLimit(1).minimumScaleFactor(0.8)
-                                Circle().fill(a[k] != 0 ? Theme.accent : .clear).frame(width: 4, height: 4)
-                            }.foregroundStyle(k == adjustKey ? Theme.accent : .white).frame(maxWidth: .infinity, minHeight: 52)
-                        }.buttonStyle(.plain)
-                    }
-                }
-            } else if tab == 1 {
-                HStack {
-                    ForEach(0..<8, id: \.self) { n in
-                        Button { band = n } label: {
-                            Circle().fill(Color(hue: ColorEngine.hslCenters[n] / 360, saturation: 0.8, brightness: 0.95)).frame(width: 26, height: 26)
-                                .overlay(Circle().strokeBorder(.white, lineWidth: band == n ? 3 : 0)).frame(maxWidth: .infinity, minHeight: 40)
-                        }.buttonStyle(.plain).accessibilityLabel(["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"][n])
-                    }
-                }
-                SliderRow(title: "Hue", value: a.hsl[band].hue, range: -1...1, reset: 0) { v in setAdjust("h\(band)") { $0.hsl[band].hue = v } }
-                SliderRow(title: "Saturation", value: a.hsl[band].saturation, range: -1...1, reset: 0) { v in setAdjust("s\(band)") { $0.hsl[band].saturation = v } }
-                SliderRow(title: "Lightness", value: a.hsl[band].lightness, range: -1...1, reset: 0) { v in setAdjust("l\(band)") { $0.hsl[band].lightness = v } }
-            } else {
-                CurveEditor(points: a.curve) { p in setAdjust("curve") { $0.curve = p } }.frame(height: 160)
             }
         }
     }
@@ -456,19 +428,7 @@ struct PanelView: View {
 
     @ViewBuilder private var crop: some View {
         if let c = model.selectedClip {
-            ChipRow(items: ["Full", "1:1", "4:5", "9:16", "16:9", "4:3", "3:4"], selected: nil) { n in
-                let want: [String: Double] = ["1:1": 1, "4:5": 0.8, "9:16": 9.0 / 16, "16:9": 16.0 / 9, "4:3": 4.0 / 3, "3:4": 0.75]
-                model.editClip { c in
-                    guard let a = want[n] else { c.crop = [0, 0, 1, 1]; return }
-                    let r = a / c.media.aspect, w = min(1, r), h = min(1, 1 / r)
-                    c.crop = [(1 - w) / 2, (1 - h) / 2, w, h]
-                }
-            }
-            let l = c.crop[0], t = c.crop[1], r = 1 - l - c.crop[2], b = 1 - t - c.crop[3]
-            SliderRow(title: "Left", value: l, range: 0...max(0.01, 0.95 - r), reset: 0) { v in model.editClip("cl") { $0.crop = [v, t, 1 - v - r, 1 - t - b] } }
-            SliderRow(title: "Right", value: r, range: 0...max(0.01, 0.95 - l), reset: 0) { v in model.editClip("cr") { $0.crop = [l, t, 1 - l - v, 1 - t - b] } }
-            SliderRow(title: "Top", value: t, range: 0...max(0.01, 0.95 - b), reset: 0) { v in model.editClip("ct") { $0.crop = [l, v, 1 - l - r, 1 - v - b] } }
-            SliderRow(title: "Bottom", value: b, range: 0...max(0.01, 0.95 - t), reset: 0) { v in model.editClip("cb") { $0.crop = [l, t, 1 - l - r, 1 - t - v] } }
+            CropControls(clip: c, ratio: $desk.ratio, turn: { model.quarterTurn() }, level: { model.level(desk) }) { k, f in model.editClip(k, f) }
         }
     }
 
@@ -840,6 +800,8 @@ struct Tile: View {
     let model: EditorModel
     let title: String
     let on: Bool
+    /// Nil takes the width there is.
+    var size: CGSize?
     let filter: @Sendable (CIImage) -> CIImage
     let action: () -> Void
     @State private var image: CGImage?
@@ -847,11 +809,11 @@ struct Tile: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 4) {
-                Color(white: 0.16).frame(height: 62)
+                Color(white: 0.16).frame(width: size?.width, height: size?.height ?? 62)
                     .overlay { if let image { Image(decorative: image, scale: 1).resizable().scaledToFill() } }
                     .clipShape(.rect(cornerRadius: 9))
                     .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(on ? Theme.accent : .clear, lineWidth: 2.5))
-                Text(title).font(.caption2).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(on ? Theme.accent : .white)
+                Text(title).font(.caption2).lineLimit(1).minimumScaleFactor(0.8).foregroundStyle(on ? Theme.accent : .white).frame(maxWidth: size?.width)
             }
         }
         .buttonStyle(.plain)

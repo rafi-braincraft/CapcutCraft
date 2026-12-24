@@ -63,7 +63,7 @@ nonisolated enum Kernels {
         lensFlare tpa ffe0b0; rainbowLight td; filmBurn ta ffffff; aurora tab 4dffb0 9a5cff; sirens tab ff2030 2050ff; disco t; lasers tab 30ff7a ff30d0
         neonFrame tab ff3fd0 35d8ff; candle ta ffb05a; colourStrobe t; windowLight ta ffe0b0; leafShadows ta fff0d0; spotlight tdpa fff2d8
         halo tpab ffd06a ff5fae; lightning ta d8e4ff; paparazzi ta ffffff; lightRibbons tab 41d8ff ff5fd0; neonOutline tab ff3fd0 35d8ff; sunCorner ta ffc070
-        glitter ta ffffff; fireflies ta e8ff8a; fireworks t; meteors tda bfe0ff; magicSwirl tpab ffe08a ff8ad8; starTravel tdpa a8d0ff; snowCrystals ta ffffff
+        glitter ta ffffff; sparkle ta ffffff; softSnow ta ffffff; fireflies ta e8ff8a; fireworks t; meteors tda bfe0ff; magicSwirl tpab ffe08a ff8ad8; starTravel tdpa a8d0ff; snowCrystals ta ffffff
         fog ta e6e9f0; smoke ta 8a8894; cloudShadow t; fire ta ffffff; storm t; sandWind ta d9b27c; underwater t; rainbow t; frost t; heatShimmer t
         windLines ta ffffff; blockGlitch t; pixelDrip t; verticalRoll t; codeRain ta 40ff70; static t; interlace t; tubeScreen t; ledWall -; letters a 50ff90
         dither ab 1a1030 ffd9a0; blockColours -; scanner ta 40e0ff; badCable t; columns t; hologram ta 50d8ff; lockOn ta 60ff90; infrared ta ff6fa8

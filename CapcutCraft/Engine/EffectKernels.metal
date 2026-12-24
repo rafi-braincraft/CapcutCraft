@@ -739,6 +739,40 @@ FX(fxGlitter)
     }
     return float4(screened(c, a.rgb * add * 1.5 * k), 1);
 }
+// Stars that open, turn a little and close again. They like bright places best. v = 1 gives every star its own colour.
+FX(fxSparkle)
+    float3 add = 0;
+    for (int n = 0; n < 2; n++) {
+        const float z = n == 0 ? 3.4 : 6.1; const float2 g = q * z + n * 5.3, home = floor(g);
+        // A star reaches into the cells around it.
+        for (int y = -1; y < 2; y++) for (int x = -1; x < 2; x++) {
+            const float2 i = home + float2(x, y);
+            const float own = hash(i + n * 17.0), beat = BEAT(3) + own, turnNo = floor(beat) - 3 * floor(floor(beat) / 3), life = fract(beat);
+            const float2 h = hash2(i + turnNo * 31.7 + n * 9.1), o = (h - 0.5) * 0.8, f = turn(g - i - 0.5 - o, 0.5 * (life - 0.5) + 0.25 * (h.x - 0.5));
+            const float bright = smoothstep(0.3, 0.85, lum(PIC((i + 0.5 + o - n * 5.3) / z).rgb));
+            if (hash(i + turnNo * 7.3 + 3.1) > 0.28 + 0.62 * bright) continue;
+            const float open = sin(life * TAU / 2), size = (0.13 + 0.22 * h.y * h.y) * open * (0.75 + 0.45 * k);
+            const float2 e = abs(f) / max(size, 1e-3);
+            const float core = exp(-dot(e, e) * 7), rays = exp(-e.x * 13 - e.y * 2.1) + exp(-e.y * 13 - e.x * 2.1), glow = 0.16 * exp(-length(e) * 1.7);
+            const float3 tone = v > 0.5 ? 0.25 + 0.75 * hue(own + turnNo * 0.37) : a.rgb;
+            add += open * (0.45 + 0.55 * bright) * (tone * (rays + glow + core) + core * 0.8);
+        }
+    }
+    return float4(screened(PIC(q).rgb, add * (0.55 + 0.75 * k)), 1);
+}
+// Far flakes are small and sharp, near ones large, quick and out of focus.
+FX(fxSoftSnow)
+    float add = 0;
+    for (int n = 0; n < 6; n++) {
+        const float near = n / 5.0, z = mix(17.0, 3.2, sqrt(near));
+        const float2 g = q * z + float2(t * 0.10 * z * (0.3 + near), t * z * (0.13 + 0.24 * near)) + n * 11.3, i = floor(g), h = hash2(i + n * 19.0);
+        if (h.x < 0.38) continue;
+        const float2 o = (hash2(i + 5.7 + n) - 0.5) * 0.42 + float2(0.09 * sin(CYCLE(1) * (0.5 + h.y) + h.x * 40), 0);
+        const float r = 0.075 + 0.085 * h.y, e = length(g - i - 0.5 - o);
+        add += smoothstep(r, r * mix(0.45, 0.0, near), e) * mix(0.95, 0.42, near) * (0.55 + 0.45 * h.y);
+    }
+    return float4(screened(PIC(q).rgb, a.rgb * saturate(add) * (0.45 + 0.75 * k)), 1);
+}
 FX(fxFireflies)
     float3 add = 0;
     for (int n = 0; n < 26; n++) {

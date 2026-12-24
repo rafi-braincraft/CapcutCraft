@@ -34,14 +34,17 @@ struct EditorHost: View {
     var body: some View {
         ZStack {
             Theme.back.ignoresSafeArea()
-            if let model { EditorView(model: model, close: close) }
+            if let model { if model.isPhoto { PhotoEditorView(model: model, close: close) } else { EditorView(model: model, close: close) } }
         }
         .onAppear {
             guard model == nil else { return }
             let m = EditorModel(project: project, store: store)
-            m.selection = first.0
+            // A photo starts out selected. A video starts with nothing selected.
+            if let s = first.0 { m.selection = s }
             m.panel = first.1
             model = m
+            // The first slider shouldn't have to wait for the graphics code behind it.
+            Task.detached(priority: .utility) { try? await Task.sleep(for: .seconds(0.8)); Craft.warmUp() }
             #if DEBUG
             if let model { SelfTest.arrange(model) }
             #endif
@@ -51,7 +54,7 @@ struct EditorHost: View {
             if phase != .active { model?.saveNow() }
             if phase == .background { model?.pause() }
         }
-        .statusBarHidden()
+        .statusBarHidden(!project.isPhoto)
     }
 }
 
@@ -66,6 +69,7 @@ struct EditorView: View {
     @State private var exporting = false
     @State private var recorder = VoiceRecorder()
     @State private var strip = ToolStore()
+    @State private var desk = PhotoDesk()
     /// The timeline is built one step after the picture, so opening a project isn't one long pause.
     @State private var settled = false
 
@@ -77,8 +81,8 @@ struct EditorView: View {
             let room = geo.size.height, open = model.panel != nil, library = model.panel?.isLibrary == true
             VStack(spacing: 0) {
                 Isolate { header }.probe("header")
-                CanvasView(model: model).padding(.vertical, 10).padding(.horizontal, 16).frame(maxHeight: .infinity).clipped().probe("canvas")
-                if !model.isPhoto, !(open && room < 600) {
+                CanvasView(model: model, desk: desk).padding(.vertical, 10).padding(.horizontal, 16).frame(maxHeight: .infinity).clipped().probe("canvas")
+                if !(open && room < 600) {
                     Isolate { transport }
                     ZStack { if settled { TrackView(model: model, addingMedia: $addingMain) } else { Color.clear } }
                         .frame(height: library ? 0 : open ? min(128, room * 0.15) : min(210, room * 0.3)).clipped().allowsHitTesting(!library).accessibilityHidden(library)
@@ -86,7 +90,7 @@ struct EditorView: View {
                 // The toolbar stays behind an open panel; rebuilding its buttons every time cost several frames.
                 ZStack(alignment: .bottom) {
                     Isolate { tools }.opacity(open ? 0 : 1).allowsHitTesting(!open).accessibilityHidden(open)
-                    if let p = model.panel { PanelView(model: model, panel: p, room: room).id(p).transition(.move(edge: .bottom)) }
+                    if let p = model.panel { PanelView(model: model, desk: desk, panel: p, room: room).id(p).transition(.move(edge: .bottom)) }
                 }.probe("bottom")
             }
         }
@@ -94,7 +98,12 @@ struct EditorView: View {
         .background(Theme.back.ignoresSafeArea())
         .tint(Theme.accent)
         .animation(.snappy(duration: 0.22), value: model.panel)
-        .overlay { if let b = model.busy { busy(b) } }
+        .onChange(of: model.panel) { old, new in
+            if new != .adjust { desk.shut(model, keep: true) }
+            if old == .crop || new == .crop { desk.stage.reset(); desk.ratio = nil }
+            if new == .crop { model.pause() }
+        }
+        .overlay { if let b = model.busy { BusyView(busy: b) { model.cancelWork() } } }
         .photosPicker(isPresented: $showPicker, selection: $picked, maxSelectionCount: picking == .replace ? 1 : 30, matching: .any(of: [.images, .videos]))
         .onChange(of: addingMain) { if addingMain { addingMain = false; pick(.main) } }
         .onChange(of: picked) {
@@ -157,18 +166,6 @@ struct EditorView: View {
         .buttonStyle(.plain).padding(.horizontal, 14)
     }
 
-    private func busy(_ b: EditorModel.Busy) -> some View {
-        ZStack {
-            Color.black.opacity(0.55).ignoresSafeArea()
-            VStack(spacing: 14) {
-                if let p = b.progress { ProgressView(value: min(max(p, 0), 1)).frame(width: 170) } else { ProgressView() }
-                Text(b.title).font(.subheadline)
-                Button("Cancel") { model.cancelWork() }.font(.footnote).foregroundStyle(Theme.dim).frame(minHeight: 32)
-            }
-            .padding(24).background(Theme.raised, in: .rect(cornerRadius: 18))
-        }
-    }
-
     // MARK: Toolbar
 
     private struct Tool: Identifiable { var id: String; var icon: String; var on = false; var act: () -> Void }
@@ -180,7 +177,7 @@ struct EditorView: View {
         if model.panel == nil { strip.items = items.map { ($0.id, $0.icon, $0.on) } }
         return Color.clear.frame(height: 70).overlay { ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(spacing: 2) {
-                if model.selection != nil, !model.isPhoto {
+                if model.selection != nil {
                     Button { model.selection = nil } label: {
                         Image(systemName: "chevron.left").frame(width: 34, height: 54).background(Theme.raised, in: .rect(cornerRadius: 10))
                     }.buttonStyle(.plain).accessibilityLabel("Back").padding(.trailing, 4)
@@ -203,32 +200,23 @@ struct EditorView: View {
     private func open(_ p: Panel) -> () -> Void { { model.panel = p } }
 
     private var items: [Tool] {
-        let photo = model.isPhoto
         if let c = model.selectedClip {
             let main = if case .clip = model.selection { true } else { false }
-            var t: [Tool] = []
-            if !photo {
-                t += [Tool(id: "Split", icon: "scissors") { model.split() }]
-                if !c.isImage { t += [Tool(id: "Speed", icon: "speedometer", on: c.speed != 1 || c.speedCurve != nil, act: open(.speed))] }
-                if c.media.hasAudio { t += [Tool(id: "Volume", icon: "speaker.wave.2", act: open(.volume))] }
-                t += [Tool(id: "Animate", icon: "wand.and.rays", on: c.animIn != nil || c.animOut != nil || c.animLoop != nil, act: open(.animate))]
-            }
-            t += [Tool(id: "Looks", icon: "camera.filters", on: c.look != nil, act: open(.looks)),
+            var t = [Tool(id: "Split", icon: "scissors") { model.split() }]
+            if !c.isImage { t += [Tool(id: "Speed", icon: "speedometer", on: c.speed != 1 || c.speedCurve != nil, act: open(.speed))] }
+            if c.media.hasAudio { t += [Tool(id: "Volume", icon: "speaker.wave.2", act: open(.volume))] }
+            t += [Tool(id: "Animate", icon: "wand.and.rays", on: c.animIn != nil || c.animOut != nil || c.animLoop != nil, act: open(.animate)),
+                  Tool(id: "Styles", icon: "swatchpalette", act: open(.styles)),
+                  Tool(id: "Looks", icon: "camera.filters", on: c.look != nil, act: open(.looks)),
                   Tool(id: "Adjust", icon: "slider.horizontal.3", on: !c.adjust.isIdentity, act: open(.adjust)),
-                  Tool(id: "Auto enhance", icon: "wand.and.stars") { autoEnhance() },
-                  Tool(id: "Cutout", icon: "person.and.background.dotted", on: c.cutout) { cutout() },
+                  Tool(id: "Auto enhance", icon: "wand.and.stars") { let m = model; m.run("Enhancing") { await m.autoEnhance() } },
+                  Tool(id: "Retouch", icon: "face.dashed", on: c.beauty != nil, act: open(.retouch)),
+                  Tool(id: "Cutout", icon: "person.and.background.dotted", on: c.cutout) { model.toggleCutout() },
                   Tool(id: "Chroma key", icon: "eyedropper", on: c.chroma != nil, act: open(.chroma)),
                   Tool(id: "Mask", icon: "circle.square", on: c.mask.shape != .none, act: open(.mask)),
                   Tool(id: "Crop", icon: "crop", act: open(.crop)),
                   Tool(id: "Transform", icon: "arrow.up.and.down.and.arrow.left.and.right", act: open(.transform)),
                   Tool(id: "Blend", icon: "circle.lefthalf.striped.horizontal", on: c.blend != .normal, act: open(.blend))]
-            if photo {
-                t += [Tool(id: "Effects", icon: "sparkles", act: open(.effects)), Tool(id: "Text", icon: "textformat") { model.addText("Your text"); model.panel = .text }, Tool(id: "Text templates", icon: "textformat.alt", act: open(.designs)),
-                      Tool(id: "Stickers", icon: "face.smiling", act: open(.stickers)), Tool(id: "Add photo", icon: "photo.on.rectangle") { pick(.overlay) },
-                      Tool(id: "Canvas", icon: "aspectratio", act: open(.canvas)), Tool(id: "Background", icon: "rectangle.fill", act: open(.background))]
-                if !main { t += [Tool(id: "Delete", icon: "trash") { model.deleteSelected() }] }
-                return t
-            }
             t += [Tool(id: "Keyframes", icon: "diamond", on: !c.keyframes.isEmpty, act: open(.keyframes)),
                   Tool(id: main ? "To overlay" : "To main", icon: "square.on.square") { model.switchTrack() },
                   Tool(id: "Replace", icon: "arrow.triangle.2.circlepath") { pick(.replace) },
@@ -245,12 +233,10 @@ struct EditorView: View {
             if !x.isSticker { t += [Tool(id: "Style", icon: "textformat", act: open(.textStyle))] }
             if !x.isSticker, !x.isCaption { t += [Tool(id: "Templates", icon: "textformat.alt", act: open(.designs))] }
             if x.group != nil { t += [Tool(id: "Separate lines", icon: "rectangle.split.1x2") { model.ungroup() }, Tool(id: "Delete all", icon: "trash.slash") { model.deleteDesign() }] }
-            if !photo { t += [Tool(id: "Split", icon: "scissors") { model.split() }, Tool(id: "Animate", icon: "wand.and.rays", act: open(.animate)),
-                              Tool(id: "Keyframes", icon: "diamond", on: !x.keyframes.isEmpty, act: open(.keyframes)), Tool(id: "Speak", icon: "waveform.and.person.filled", act: open(.speech))] }
-            t += [Tool(id: "Transform", icon: "arrow.up.and.down.and.arrow.left.and.right", act: open(.transform)), Tool(id: "Duplicate", icon: "plus.square.on.square") { model.duplicateSelected() },
-                  Tool(id: "Delete", icon: "trash") { model.deleteSelected() }]
-            if photo { t.append(Tool(id: "Done", icon: "checkmark") { model.selection = model.project.clips.first.map { .clip($0.id) } }) }
-            return t
+            return t + [Tool(id: "Split", icon: "scissors") { model.split() }, Tool(id: "Animate", icon: "wand.and.rays", act: open(.animate)),
+                        Tool(id: "Keyframes", icon: "diamond", on: !x.keyframes.isEmpty, act: open(.keyframes)), Tool(id: "Speak", icon: "waveform.and.person.filled", act: open(.speech)),
+                        Tool(id: "Transform", icon: "arrow.up.and.down.and.arrow.left.and.right", act: open(.transform)), Tool(id: "Duplicate", icon: "plus.square.on.square") { model.duplicateSelected() },
+                        Tool(id: "Delete", icon: "trash") { model.deleteSelected() }]
         }
         if model.selectedAudio != nil {
             return [Tool(id: "Split", icon: "scissors") { model.split() }, Tool(id: "Volume", icon: "speaker.wave.2", act: open(.volume)),
@@ -259,13 +245,10 @@ struct EditorView: View {
                     Tool(id: "Duplicate", icon: "plus.square.on.square") { model.duplicateSelected() }, Tool(id: "Delete", icon: "trash") { model.deleteSelected() }]
         }
         if let e = model.selectedEffect {
-            var t = [Tool(id: "Edit", icon: "slider.horizontal.3", act: open(e.kind == .adjust ? .adjust : e.kind == .look ? .looks : .effects)),
-                     Tool(id: "Split", icon: "scissors") { model.split() }, Tool(id: "Duplicate", icon: "plus.square.on.square") { model.duplicateSelected() },
-                     Tool(id: "Delete", icon: "trash") { model.deleteSelected() }]
-            if photo { t.remove(at: 1); t.append(Tool(id: "Done", icon: "checkmark") { model.selection = model.project.clips.first.map { .clip($0.id) } }) }
-            return t
+            return [Tool(id: "Edit", icon: "slider.horizontal.3", act: open(e.kind == .adjust ? .adjust : e.kind == .look ? .looks : .effects)),
+                    Tool(id: "Split", icon: "scissors") { model.split() }, Tool(id: "Duplicate", icon: "plus.square.on.square") { model.duplicateSelected() },
+                    Tool(id: "Delete", icon: "trash") { model.deleteSelected() }]
         }
-        if photo { return [Tool(id: "Edit photo", icon: "photo") { model.selection = model.project.clips.first.map { .clip($0.id) } }] }
         return [Tool(id: "Split", icon: "scissors") { model.split() },
                 Tool(id: "Effects", icon: "sparkles", act: open(.effects)),
                 Tool(id: "Transitions", icon: "rectangle.righthalf.inset.filled.arrow.right") { model.openTransitions() },
@@ -308,34 +291,6 @@ struct EditorView: View {
         }
         if recorder.recording == false { model.player.isMuted = false }
     }
-
-    /// Looks for a person first, then for any object, and says so when there is neither.
-    private func cutout() {
-        guard let c = model.selectedClip else { return }
-        guard !c.cutout else { return model.editClip { $0.cutout = false } }
-        let folder = model.folder, main = if case .clip = model.selection { true } else { false }
-        model.run("Finding the subject") {
-            var frames: [CGImage] = []
-            for k in c.isImage ? [0] : [0.1, 0.5, 0.9] { frames.append(try await MediaKit.picture(c, at: c.sourceStart + c.sourceDuration * k, in: folder)) }
-            guard let object = await PersonCutout.find(in: frames) else { throw EngineError("No person or object stands out enough to cut out here.") }
-            model.editClip { $0.cutout = true; $0.cutoutObject = object }
-            // The next step is nearly always choosing what goes behind.
-            if main { model.panel = .background }
-        }
-    }
-
-    /// Measures the current frame and sets sensible corrections, all editable afterwards.
-    private func autoEnhance() {
-        guard let c = model.selectedClip else { return }
-        let folder = model.folder, t = c.sourceStart + c.sourceOffset(at: min(max(model.localTime, 0), c.duration))
-        model.run("Enhancing") {
-            let s = AutoTone.measure(try await MediaKit.picture(c, at: t, in: folder))
-            model.editClip { c in
-                c.adjust[.exposure] = s.exposure; c.adjust[.contrast] = s.contrast; c.adjust[.temperature] = s.temperature
-                c.adjust[.vibrance] = s.vibrance; c.adjust[.shadows] = s.shadows; c.adjust[.sharpen] = 0.15
-            }
-        }
-    }
 }
 
 nonisolated enum AutoTone {
@@ -359,6 +314,9 @@ nonisolated enum AutoTone {
         func cl(_ v: Double, _ m: Double) -> Double { min(max(v, -m), m) }
         // Judge the colour cast by what should be grey; a brown animal on a grey wall isn't a warm picture.
         let warm = greys > count * 0.04 ? cast / greys : (b - r) / count * 0.6
-        return (cl((0.47 - mid) * 0.9, 0.45), cl((0.8 - (hi - lo)) * 0.6, 0.35), cl(warm * 0.8, 0.3), cl((0.3 - sat / count) * 1.2, 0.4), cl((0.12 - lo) * 1.5, 0.3))
+        // Halfway to an even middle, in the light the exposure slider works in.
+        func light(_ v: Double) -> Double { pow((min(max(v, 0.004), 0.98) + 0.055) / 1.055, 2.4) }
+        let goal = mid + (0.47 - mid) * 0.5, stops = goal > mid ? log2(log(1 - light(goal)) / log(1 - light(mid))) : log2(light(goal) / light(mid))
+        return (cl(stops / 2, 0.5), cl((0.8 - (hi - lo)) * 0.6, 0.35), cl(warm * 0.8, 0.3), cl((0.3 - sat / count) * 1.2, 0.4), cl((0.12 - lo) * 1.5, 0.3))
     }
 }

@@ -13,7 +13,7 @@ enum Selection: Hashable {
 enum Panel: Hashable {
     /// Lists of moving pictures take more room, and the timeline makes way so the preview stays large.
     var isLibrary: Bool { switch self { case .effects, .transition: true; default: false } }
-    case canvas, background, effects, looks, adjust, hsl, curves, text, textStyle, stickers, captions, transcript, speech, sounds, designs
+    case canvas, background, effects, styles, looks, adjust, retouch, text, textStyle, stickers, captions, transcript, speech, sounds, designs
     case speed, volume, animate, mask, blend, chroma, crop, transform, keyframes, voice, transition(UUID), layer
 }
 
@@ -160,7 +160,7 @@ enum Panel: Hashable {
         project = p
         let shape = p.outline
         if shape != outline { outline = shape; duration = p.duration; mainDuration = p.mainDuration }
-        if let s = selection, !exists(s) { selection = nil; panel = nil }
+        if let s = selection, !exists(s) { selection = isPhoto ? baseSelection : nil; panel = nil }
         if playhead > duration { playhead = duration }
         refresh()
         saving?.cancel()
@@ -185,6 +185,8 @@ enum Panel: Hashable {
     // MARK: Playback
 
     private func refresh() {
+        // A photo is drawn by its own stage, which needs no timeline.
+        guard !isPhoto else { return }
         stale = true
         guard refreshing == nil, !holdRefresh else { return }
         refreshing = Task {
@@ -458,14 +460,44 @@ enum Panel: Hashable {
         if asOverlay, let id = clips.last?.id { selection = .overlay(id) }
     }
 
-    func importMedia(_ urls: [URL], asOverlay: Bool) {
-        run("Importing") { [folder] in
-            var refs: [MediaRef] = []
-            for u in urls { refs.append(try await MediaKit.add(u, to: folder)) }
-            self.insert(refs.filter { $0.kind != .audio }, asOverlay: asOverlay)
-            for r in refs where r.kind == .audio { self.addAudio(r) }
+    func importMedia(_ urls: [URL], asOverlay: Bool) { run("Importing") { try await self.bringIn(urls, asOverlay: asOverlay) } }
+    func bringIn(_ urls: [URL], asOverlay: Bool) async throws {
+        var refs: [MediaRef] = []
+        for u in urls { refs.append(try await MediaKit.add(u, to: folder)) }
+        insert(refs.filter { $0.kind != .audio }, asOverlay: asOverlay)
+        for r in refs where r.kind == .audio { addAudio(r) }
+    }
+
+    /// Looks for a person first, then for any object, and says so when there is neither.
+    func toggleCutout() {
+        guard let c = selectedClip else { return }
+        guard !c.cutout else { return editClip { $0.cutout = false } }
+        let main = if case .clip = selection { true } else { false }
+        run("Finding the subject") { [folder] in
+            var frames: [CGImage] = []
+            for k in c.isImage ? [0] : [0.1, 0.5, 0.9] { frames.append(try await MediaKit.picture(c, at: c.sourceStart + c.sourceDuration * k, in: folder)) }
+            guard let object = await PersonCutout.find(in: frames) else { throw EngineError("No person or object stands out enough to cut out here.") }
+            self.editClip { $0.cutout = true; $0.cutoutObject = object }
+            // The next step is nearly always choosing what goes behind.
+            if main { self.panel = .background }
         }
     }
+
+    /// Measures the picture on show and sets sensible corrections, all editable afterwards.
+    func autoEnhance() async {
+        guard let c = selectedClip else { return }
+        let t = c.sourceStart + c.sourceOffset(at: min(max(localTime, 0), c.duration))
+        do {
+            let s = AutoTone.measure(try await MediaKit.picture(c, at: t, in: folder))
+            editClip { c in
+                c.adjust[.exposure] = s.exposure; c.adjust[.contrast] = s.contrast; c.adjust[.temperature] = s.temperature
+                c.adjust[.vibrance] = s.vibrance; c.adjust[.shadows] = s.shadows; c.adjust[.sharpen] = 0.15
+            }
+        } catch { alert = EngineError.plain(error) }
+    }
+
+    /// Puts an added photo over the others.
+    func toFront() { let top = (project.overlays.map(\.lane).max() ?? 0) + 1; editClip { $0.lane = top } }
 
     /// `lead` is how much of the beginning to leave out. It can be brought back by trimming.
     func addAudio(_ m: MediaRef, at time: Double? = nil, skipping lead: Double = 0) {
@@ -786,7 +818,7 @@ enum Panel: Hashable {
             guard m.kind != .audio else { throw EngineError("Choose a photo or video.") }
             self.editClip { c in
                 let length = c.duration
-                c.media = m; c.sourceStart = 0; c.crop = [0, 0, 1, 1]; c.forward = nil
+                c.media = m; c.sourceStart = 0; c.crop = [0, 0, 1, 1]; c.forward = nil; c.turns = nil; c.straighten = nil
                 c.speedCurve = nil
                 if m.kind == .image { c.speed = 1; c.sourceDuration = length } else { c.sourceDuration = min(length * c.speed, m.duration) }
             }

@@ -21,12 +21,15 @@ nonisolated struct BuiltTimeline: @unchecked Sendable {
     var audioTracks: [CMPersistentTrackID: [AudioSpan]]
     var duration: Double
     var folder: URL
+    /// Tracks with footage that has more than eight bits a colour.
+    var deep: Set<CMPersistentTrackID> = []
 
     struct AudioSpan: Sendable { var id: UUID; var start: Double; var duration: Double }
 
     /// Cheap to rebuild: carries every visual setting but no media edits.
-    func videoComposition(_ project: Project, size: CGSize, fps: Int) -> AVMutableVideoComposition {
-        let scene = RenderScene(project: project, tracks: tracks, folder: folder)
+    func videoComposition(_ project: Project, size: CGSize, fps: Int, fine: Bool = false) -> AVMutableVideoComposition {
+        var scene = RenderScene(project: project, tracks: tracks, folder: folder)
+        scene.fine = fine
         let v = AVMutableVideoComposition()
         v.customVideoCompositorClass = SceneCompositor.self
         v.renderSize = size
@@ -175,6 +178,8 @@ nonisolated enum TimelineBuilder {
             sound[track.trackID, default: []].append(.init(id: a.id, start: a.start, duration: a.duration))
         }
         withExtendedLifetime(assets) {}
-        return BuiltTimeline(composition: comp, tracks: map, audioTracks: sound, duration: total, folder: folder)
+        var deep: Set<CMPersistentTrackID> = []
+        for t in comp.tracks(withMediaType: .video) where FrameFeed.deep(try await t.load(.formatDescriptions)) { deep.insert(t.trackID) }
+        return BuiltTimeline(composition: comp, tracks: map, audioTracks: sound, duration: total, folder: folder, deep: deep)
     }
 }

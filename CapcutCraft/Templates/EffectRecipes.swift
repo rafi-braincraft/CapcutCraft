@@ -116,6 +116,9 @@ nonisolated enum EffectRecipes {
         """),
         ("Light", """
         Lens flare = lensFlare
+        Prism edge = Prism edge
+        Rosy leak = Rosy leak
+        Sea leak = Sea leak
         Blue flare = lensFlare .8 8fc8ff
         God rays = godRays
         Cold rays = godRays .8 b8d8ff
@@ -434,6 +437,7 @@ nonisolated enum EffectRecipes {
         """),
         ("Distort", """
         Ripples = ripple
+        Twist mirror = Twist mirror
         Raindrop rings = dropRings
         Water surface = water
         Pool light = poolLight
@@ -626,6 +630,8 @@ nonisolated enum EffectRecipes {
         Acid = Duotone .8 10240a d4ff3a
         Electric blue = Duotone .8 020b2e 4cc9ff + Bloom .3
         Hot wire = Neon edges .7 + Embers .5
+        Neon drawing = Neon drawing
+        Neon drawing in snow = Neon drawing .8 + Soft snow .7
         """),
         ("Sparkle", """
         Glitter = glitter
@@ -643,6 +649,12 @@ nonisolated enum EffectRecipes {
         Pixie path = magicSwirl .8 a8ffb0 ffffff + fireflies .8
         Diamond dust = glitter .8 dff3ff + starGlint .8 + Porcelain .7
         Stardust = starTravel .7 + glitter .8 + Dreamy .4
+        Star sparkle = Star sparkle
+        Gold sparkle = Gold sparkle
+        Rainbow sparkle = Rainbow sparkle
+        Holo foil = Holo foil
+        Holo party = Holo foil .7 + Rainbow sparkle .7
+        Gala = Gold sparkle .8 + Soft haze .6
         """),
         ("Weather", """
         Snow crystals = snowCrystals
@@ -658,6 +670,8 @@ nonisolated enum EffectRecipes {
         Blue fire = fire:1 .8 60a8ff
         Snowstorm = snowCrystals 1 + fog .7 + windLines .8
         After the rain = rainbow .9 + rainGlass .6
+        Soft snow = Soft snow
+        Snowy dusk = Soft snow .8 + Dusk .8
         Monsoon = Rain 1 + storm .8 + camera:4 .4
         Morning mist = fog .9 + godRays .7 + Linen .5
         Icy window = frost .9 + Snow .8 + Lagoon .6
@@ -733,6 +747,8 @@ nonisolated enum EffectRecipes {
         Late night TV = Scan lines .6 + Bloom .4 + Lagoon .5
         Security cam = Viewfinder .6 + Mono .9 + Scan lines .5
         Lost signal = VHS .9 + Glitch .9 ~1.5
+        Curved TV = Curved TV
+        Old games room = Curved TV .8 + Warm seventies .7
         """),
         ("Art", """
         Oil painting = oilPaint
@@ -805,6 +821,12 @@ nonisolated enum EffectRecipes {
         Pencil test = Sketch .9
         Blueprint = Sketch .8 + Duotone .9 0b3d91 ffffff
         Cutting mat = Posterize .6 + Border .5 2a9d8f
+        Dot print = Dot print
+        Colour dots = Colour dots
+        Sunset ink = Sunset ink
+        Ocean ink = Ocean ink
+        Mint ink = Mint ink
+        Night ink = Night ink
         """),
         ("Open and close", """
         Iris open = open:0

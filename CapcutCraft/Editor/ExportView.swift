@@ -18,6 +18,8 @@ struct ExportView: View {
     @State private var cover: CGImage?
     @State private var exporter: Exporter?
     @State private var job: Task<Void, Never>?
+    /// How large the video gets with the settings it was worked out for.
+    @State private var gauge: (of: ExportSettings, is: Gauge)?
 
     var body: some View {
         VStack(spacing: 18) {
@@ -51,9 +53,9 @@ struct ExportView: View {
                     if !gif {
                         row("Resolution") { Picker("Resolution", selection: $settings.shortSide) { ForEach(ExportSettings.sides, id: \.self) { Text(verbatim: $0 == 1440 ? "2K" : $0 == 2160 ? "4K" : "\($0)p").tag($0) } }.pickerStyle(.segmented) }
                         row("Frame rate") { Picker("Frame rate", selection: $settings.fps) { ForEach(ExportSettings.rates, id: \.self) { Text("\($0)").tag($0) } }.pickerStyle(.segmented) }
-                        row("Quality") { Picker("Quality", selection: $settings.quality) { Text("Smaller").tag(0.6); Text("Balanced").tag(1.0); Text("Best").tag(1.8) }.pickerStyle(.segmented) }
+                        row("Quality") { Picker("Quality", selection: $settings.quality) { ForEach(ExportSettings.Quality.allCases, id: \.self) { Text($0.rawValue).tag($0) } }.pickerStyle(.segmented) }
                         row("Codec") { Picker("Codec", selection: $settings.hevc) { Text("HEVC").tag(true); Text("H.264").tag(false) }.pickerStyle(.segmented) }
-                        Text("About \(ByteCountFormatter.string(fromByteCount: Int64((Double(settings.bitrate(project.size(short: Double(settings.shortSide)))) + 192_000) * project.duration / 8), countStyle: .file)) for \(clock(project.duration))").font(.footnote).foregroundStyle(Theme.dim)
+                        Text(gauge.map { "About \(ByteCountFormatter.string(fromByteCount: Int64(($0.is.rate + 256_000) * project.duration / 8), countStyle: .file)) for \(clock(project.duration))" } ?? "Working out the size…").font(.footnote).foregroundStyle(Theme.dim)
                     } else { Text("GIFs are 360p at 12 frames a second, up to 15 seconds.").font(.footnote).foregroundStyle(Theme.dim) }
                 }
                 big("Export", "square.and.arrow.up", filled: true, start)
@@ -67,6 +69,13 @@ struct ExportView: View {
         .interactiveDismissDisabled(progress != nil)
         .onAppear { if let full = project.photoSide { settings.shortSide = full } }
         .task { cover = try? await Exporter.still(project, folder: folder, at: at, short: 360) }
+        .task(id: progress == nil && result == nil && !gif && !project.isPhoto ? settings : nil) {
+            guard progress == nil, result == nil, !gif, !project.isPhoto else { return }
+            gauge = nil
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let g = try? await Gauge.read(project, folder: folder, settings: settings), !Task.isCancelled else { return }
+            gauge = (settings, g)
+        }
         .onDisappear {
             // Whatever it was shared with gets a minute to take its copy.
             if let result { Task { try? await Task.sleep(for: .seconds(60)); try? FileManager.default.removeItem(at: result) } }
@@ -91,11 +100,8 @@ struct ExportView: View {
             do {
                 let report: @Sendable (Double) -> Void = { p in Task { @MainActor in if let old = progress { if p == 0, old > 0.01 { again = true }; progress = p } } }
                 if project.isPhoto {
-                    let cg = try await Exporter.still(project, folder: folder, at: 0, short: Double(settings.shortSide))
-                    let url = URL.temporaryDirectory.appendingPathComponent("photo-\(UUID().uuidString.prefix(8)).\(jpeg ? "jpg" : "png")")
-                    try MediaKit.write(cg, to: url, type: jpeg ? .jpeg : .png)
-                    result = url
-                } else if gif { result = try await e.gif(project, folder: folder, progress: report) } else { result = try await e.video(project, folder: folder, settings: settings, progress: report) }
+                    result = try await Exporter.photo(project, folder: folder, short: settings.shortSide, jpeg: jpeg)
+                } else if gif { result = try await e.gif(project, folder: folder, progress: report) } else { result = try await e.video(project, folder: folder, settings: settings, gauge: gauge?.of == settings ? gauge?.is : nil, progress: report) }
             } catch is CancellationError {} catch { self.error = EngineError.plain(error) }
             progress = nil
             UIApplication.shared.isIdleTimerDisabled = false

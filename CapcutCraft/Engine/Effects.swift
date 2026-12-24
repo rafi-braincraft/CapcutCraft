@@ -200,8 +200,9 @@ nonisolated struct EffectRun {
         if uses.contains("b") { second = nil }
         let turn = uses.contains("d") ? set.angle ?? s.angle ?? 0 : s.angle ?? 0
         guard s.isDrawn else {
-            if Look.byName[s.name] != nil { return ColorEngine.look(image, s.name, k) }
-            return Overlays.apply(s.name, to: image, time: clock, amount: k, color: a, second: b) ?? Effects.single(s.name, to: image, time: clock, amount: k, turn: turn, centre: centre) ?? image
+            if Look.byName[s.name] != nil { return ColorEngine.look(image, s.name, k, time: clock) }
+            return Overlays.apply(s.name, to: image, time: clock, amount: k, color: a, second: b) ?? Effects.single(s.name, to: image, time: clock, amount: k, turn: turn, centre: centre)
+                ?? Craft.effect(s.name, to: image, time: clock, amount: k) ?? image
         }
         guard let info = Kernels.info[s.name] else { return image }
         var images = [image], time = clock

@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 
 /// Times every screen refresh while something moves.
-@MainActor private final class FrameMeter: NSObject {
+@MainActor final class FrameMeter: NSObject {
     struct Result {
         var rate = 0.0, late = 0, worst = 0.0, hitch = 0.0, main = 0.0, total = 0.0
         var text: String { String(format: "%3.0f a second, %d late, worst %.0f ms, hitch %.1f ms/s, main thread %.0f%%, app %.0f%%", rate, late, worst * 1000, hitch, main * 100, total * 100) }

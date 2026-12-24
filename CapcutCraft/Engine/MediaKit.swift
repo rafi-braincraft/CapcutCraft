@@ -4,6 +4,7 @@ import Foundation
 import ImageIO
 import UIKit
 import UniformTypeIdentifiers
+import VideoToolbox
 
 nonisolated enum MediaKit {
     // MARK: Import
@@ -63,9 +64,33 @@ nonisolated enum MediaKit {
         return MediaRef(kind: .image, file: file, name: name, width: Double(image.width), height: Double(image.height))
     }
 
-    static func write(_ image: CGImage, to url: URL, type: UTType) throws {
+    /// Keeps an edited photo in the project. Solid ones as a JPEG close to lossless, which is many times quicker to write.
+    @concurrent static func keep(_ image: CGImage, in folder: URL, name: String) async throws -> MediaRef {
+        let solid = [.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo) || isSolid(image), file = "\(UUID().uuidString.prefix(12)).\(solid ? "jpg" : "png")"
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try write(image, to: folder.appendingPathComponent(file), type: solid ? .jpeg : .png, quality: 0.98)
+        return MediaRef(kind: .image, file: file, name: name, width: Double(image.width), height: Double(image.height))
+    }
+    /// Whether nothing shows through, judged on a small copy.
+    static func isSolid(_ image: CGImage) -> Bool {
+        let n = 64
+        var px = [UInt8](repeating: 0, count: n * n * 4)
+        guard let c = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+        c.draw(image, in: CGRect(x: 0, y: 0, width: n, height: n))
+        return !stride(from: 3, to: px.count, by: 4).contains { px[$0] < 253 }
+    }
+
+    /// `taken` is the photo this came from. When and with which camera it was taken is copied; where is not.
+    static func write(_ image: CGImage, to url: URL, type: UTType, quality: Double = 0.95, taken: URL? = nil) throws {
         guard let out = CGImageDestinationCreateWithURL(url as CFURL, type.identifier as CFString, 1, nil) else { throw EngineError("Couldn't save the image.") }
-        CGImageDestinationAddImage(out, image, [kCGImageDestinationLossyCompressionQuality: 0.95] as CFDictionary)
+        var about: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        if let s = taken.flatMap({ CGImageSourceCreateWithURL($0 as CFURL, nil) }), let old = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] {
+            var exif = old[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:], tiff = old[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+            for k in [kCGImagePropertyExifPixelXDimension, kCGImagePropertyExifPixelYDimension, kCGImagePropertyExifMakerNote, kCGImagePropertyExifUserComment, kCGImagePropertyExifSubjectArea] { exif[k] = nil }
+            tiff[kCGImagePropertyTIFFOrientation] = nil
+            about[kCGImagePropertyExifDictionary] = exif; about[kCGImagePropertyTIFFDictionary] = tiff
+        }
+        CGImageDestinationAddImage(out, image, about as CFDictionary)
         guard CGImageDestinationFinalize(out) else { throw EngineError("Couldn't save the image.") }
     }
 
@@ -104,21 +129,23 @@ nonisolated enum MediaKit {
     }
     static func blankVideo() async throws -> URL { try await blankTask.value }
 
-    /// Renders part of a video backwards, a second at a time so memory stays flat.
+    /// Renders part of a video backwards, a few pictures at a time so memory stays flat.
     @concurrent static func reverse(_ media: MediaRef, from start: Double, length: Double, in folder: URL, progress: @escaping @Sendable (Double) -> Void) async throws -> MediaRef {
         let asset = AVURLAsset(url: folder.appendingPathComponent(media.file))
         guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw EngineError("There's no video to reverse.") }
-        let (size, m) = try await track.load(.naturalSize, .preferredTransform)
+        let (size, m, rate, formats) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate, .formatDescriptions), deep = FrameFeed.deep(formats)
         let file = "\(UUID().uuidString.prefix(12)).mov"
-        let writer = try await FrameWriter(url: folder.appendingPathComponent(file), size: size, orientation: m)
+        let writer = try await FrameWriter(url: folder.appendingPathComponent(file), size: size, orientation: m, deep: deep)
+        // A second at most, and no more than 300 MB: large pictures at high frame rates add up quickly.
+        let piece = min(max(300_000_000 / (size.width * size.height * (deep ? 3 : 1.5)) / Double(max(rate, 24)), 0.1), 1)
         var end = start + length
         while end > start + 0.001 {
             try Task.checkCancellation()
-            let from = max(start, end - 1)
+            let from = max(start, end - piece)
             let reader = try AVAssetReader(asset: asset)
             reader.timeRange = CMTimeRange(start: cm(from), end: cm(end))
             let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
+                kCVPixelBufferPixelFormatTypeKey as String: deep ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange])
             reader.add(out)
             guard reader.startReading() else { throw reader.error ?? EngineError("Couldn't read the video.") }
             var frames: [(CVPixelBuffer, Double)] = []
@@ -158,11 +185,16 @@ nonisolated final class FrameWriter: @unchecked Sendable {
     private let writer: AVAssetWriter, input: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor
     private var last = CMTime.negativeInfinity
 
-    init(url: URL, size: CGSize, orientation: CGAffineTransform) async throws {
+    /// Made to be edited again, so it keeps nearly everything. `deep` is for footage with ten bits a colour.
+    init(url: URL, size: CGSize, orientation: CGAffineTransform, deep: Bool = false) async throws {
         writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-        input = AVAssetWriterInput(mediaType: .video, outputSettings: [
-            AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height,
-            AVVideoCompressionPropertiesKey: [AVVideoAverageBitRateKey: max(200_000, Int(size.width * size.height * 6)), AVVideoMaxKeyFrameIntervalDurationKey: 0.5]])
+        func settings(_ how: [String: Any]) -> [String: Any] {
+            [AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height, AVVideoCompressionPropertiesKey: how.merging([AVVideoMaxKeyFrameIntervalDurationKey: 0.5]) { $1 }]
+        }
+        let ten: [String: Any] = deep ? [AVVideoProfileLevelKey: kVTProfileLevel_HEVC_Main10_AutoLevel as String] : [:]
+        var all = settings(ten.merging([kVTCompressionPropertyKey_Quality as String: 0.8]) { $1 })
+        if !writer.canApply(outputSettings: all, forMediaType: .video) { all = settings([AVVideoAverageBitRateKey: max(200_000, Int(size.width * size.height * 10))]) }
+        input = AVAssetWriterInput(mediaType: .video, outputSettings: all)
         input.transform = orientation
         input.expectsMediaDataInRealTime = false
         adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)

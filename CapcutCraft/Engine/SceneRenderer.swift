@@ -9,6 +9,12 @@ nonisolated struct RenderScene: Sendable {
     var placed: [PlacedClip]
     var tracks: [UUID: CMPersistentTrackID]
     var folder: URL
+    /// The local adjustment whose area is tinted, while it is being chosen.
+    var reveal: UUID?
+    /// An upright picture that takes the place of a video's frames, while one moment of it is cropped.
+    var stand: CIImage?
+    /// Set for finished videos and pictures: enlarged clips keep all the detail their files have.
+    var fine = false
 
     init(project: Project, tracks: [UUID: CMPersistentTrackID] = [:], folder: URL) {
         self.project = project
@@ -21,16 +27,19 @@ nonisolated struct RenderScene: Sendable {
 nonisolated final class SceneRenderer: @unchecked Sendable {
     typealias FrameSource = (CMPersistentTrackID) -> CIImage?
 
-    static let context: CIContext = {
+    static let context = drawer()
+    /// For the small copies in which people are looked for. On a queue of its own, one of them doesn't have to wait for a whole picture to be drawn.
+    static let side = drawer()
+    private static func drawer() -> CIContext {
         let options: [CIContextOption: Any] = [
             .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, .cacheIntermediates: false, .priorityRequestLow: false]
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return CIContext(options: options) }
         return CIContext(mtlCommandQueue: queue, options: options)
-    }()
+    }
 
     nonisolated(unsafe) private static let stills = NSCache<NSString, CIImage>()
     nonisolated(unsafe) private static let masks = NSCache<NSString, CIImage>()
-    private let person = PersonCutout()
+    private let person = PersonCutout(), reader = SceneReader()
 
     func render(_ scene: RenderScene, at t: Double, size: CGSize, frame: @escaping FrameSource) -> CIImage {
         let rect = CGRect(origin: .zero, size: size), project = scene.project
@@ -57,15 +66,22 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
         }
         // People are looked for once per picture, and only when an effect asks for them.
         var found: CIImage??
+        let still = project.isPhoto ? Self.arrangement(project, size) : nil
         func people(_ picture: CIImage) -> CIImage? {
-            if found == nil { found = .some(person.map(picture, still: project.isPhoto ? Self.arrangement(project, size) : nil)) }
+            if found == nil { found = .some(person.map(picture, still: still)) }
             return found ?? nil
         }
         for f in project.effects.sorted(by: { $0.lane < $1.lane }) where t >= f.start && t < f.end {
             switch f.kind {
             case .effect: canvas = Effects.apply(f.name, to: canvas, time: project.isPhoto ? Effects.bestMoment : t - f.start, amount: f.amount, length: f.duration, tuning: f.tuning, body: people)
-            case .look: canvas = ColorEngine.look(canvas, f.name, f.amount)
-            case .adjust: canvas = ColorEngine.adjust(canvas, f.adjust, time: t)
+            case .look: canvas = local(f, canvas, still, veil: scene.reveal == f.id) { ColorEngine.look($0, f.name, f.amount, time: t) }
+            case .adjust:
+                canvas = local(f, canvas, still, veil: scene.reveal == f.id) { picture in
+                    ColorEngine.adjust(picture, f.adjust, time: t) {
+                        if let still { return self.reader.photo(picture, key: "canvas\(still)", file: nil) }
+                        return self.reader.video(picture, key: "canvas\(t)") { self.person.people(in: $0) }
+                    }
+                }
             }
             canvas = canvas.cropped(to: rect)
         }
@@ -77,7 +93,64 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
 
     /// Stays the same while only colours and strengths of a photo change, so people aren't looked for again.
     private static func arrangement(_ p: Project, _ size: CGSize) -> String {
-        "\(size)" + (p.clips + p.overlays).map { "|\($0.media.file)\($0.crop)\($0.transform)\($0.fill)\($0.flipH)\($0.flipV)\($0.cutout)\($0.mask)" }.joined()
+        "\(size)" + (p.clips + p.overlays).map { "|\($0.media.file)\($0.crop)\($0.transform)\($0.fill)\($0.flipH)\($0.flipV)\($0.cutout)\($0.mask)\($0.turns ?? 0)\($0.straighten ?? 0)" }.joined()
+    }
+
+    /// Changes only the part of the picture the layer is meant for.
+    private func local(_ f: EffectItem, _ canvas: CIImage, _ still: String?, veil: Bool = false, _ change: (CIImage) -> CIImage) -> CIImage {
+        guard let area = f.area else { return change(canvas) }
+        let e = canvas.extent, red = RGBA(r: 1, g: 0.16, b: 0.2, a: 0.42)
+        let changed = veil ? red.image(e).composited(over: change(canvas)).cropped(to: e) : change(canvas).cropped(to: e)
+        switch area.kind {
+        case .subject, .background:
+            guard let mask = person.matte(canvas, still: still) else { return area.kind == .background ? changed : canvas }
+            let (top, under) = area.kind == .subject ? (changed, canvas) : (canvas, changed)
+            return top.apply("CIBlendWithMask", ["inputBackgroundImage": under, "inputMaskImage": mask])
+        case .circle, .gradient:
+            return changed.apply("CIBlendWithMask", ["inputBackgroundImage": canvas, "inputMaskImage": Self.fading(area, e)])
+        case .brush: return Self.painted(area.strokes, e, soft: area.shape.feather).map { changed.apply("CIBlendWithMask", ["inputBackgroundImage": canvas, "inputMaskImage": $0]) } ?? canvas
+        }
+    }
+
+    /// White where a circle or gradient lets the change through, all of it in the middle and less towards its edge.
+    static func fading(_ a: AreaMask, _ e: CGRect) -> CIImage {
+        let m = a.shape, side = min(e.width, e.height), c = CGPoint(x: e.midX + m.x * e.width, y: e.midY - m.y * e.height), turn = m.rotation * .pi / 180
+        let (inside, outside) = m.inverted ? (CIColor.black, CIColor.white) : (CIColor.white, CIColor.black)
+        if a.kind == .circle {
+            let r = max(side * m.size / 2, 1), smooth = CIVector(x: 0, y: 0, z: 3, w: -2)
+            return CIFilter(name: "CIRadialGradient", parameters: ["inputCenter": CIVector(x: 0, y: 0), "inputRadius0": r * (1 - min(max(m.feather, 0.01), 1)), "inputRadius1": r, "inputColor0": inside, "inputColor1": outside])!.outputImage!
+                .transformed(by: CGAffineTransform(translationX: c.x, y: c.y).rotated(by: -turn).scaledBy(x: m.stretch, y: 1))
+                .apply("CIColorPolynomial", ["inputRedCoefficients": smooth, "inputGreenCoefficients": smooth, "inputBlueCoefficients": smooth]).cropped(to: e)
+        }
+        // The change fills the side below the line.
+        let w = side * (0.02 + m.feather * 0.9) / 2, d = CGPoint(x: -sin(turn) * w, y: -cos(turn) * w)
+        return CIFilter(name: "CISmoothLinearGradient", parameters: ["inputPoint0": CIVector(x: c.x - d.x, y: c.y - d.y), "inputPoint1": CIVector(x: c.x + d.x, y: c.y + d.y), "inputColor0": outside, "inputColor1": inside])!.outputImage!.cropped(to: e)
+    }
+
+    /// White where the finger went. Drawn once per set of strokes.
+    static func painted(_ strokes: [BrushStroke], _ e: CGRect, soft: Double = 0.5) -> CIImage? {
+        guard strokes.contains(where: { !$0.erase }) else { return nil }
+        let k = min(1, 1024 / max(e.width, e.height)), w = max(e.width * k, 2).rounded(), h = max(e.height * k, 2).rounded(), key = "brush\(strokes.hashValue)|\(w)x\(h)|\(soft)" as NSString
+        if let hit = masks.object(forKey: key) { return hit.transformed(by: .init(scaleX: e.width / w, y: e.height / h)) }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1; format.opaque = true
+        let cg = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: format).image { r in
+            let c = r.cgContext
+            c.setFillColor(CGColor(gray: 0, alpha: 1)); c.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            c.setLineCap(.round); c.setLineJoin(.round)
+            for s in strokes {
+                guard let first = s.points.first else { continue }
+                c.setStrokeColor(CGColor(gray: s.erase ? 0 : 1, alpha: 1)); c.setLineWidth(s.width * min(w, h))
+                c.move(to: CGPoint(x: first.x * w, y: first.y * h))
+                for q in s.points.count > 1 ? Array(s.points.dropFirst()) : [first] { c.addLine(to: CGPoint(x: q.x * w + (s.points.count > 1 ? 0 : 0.1), y: q.y * h)) }
+                c.strokePath()
+            }
+        }.cgImage
+        guard let cg else { return nil }
+        let mask = CIImage(cgImage: cg).bounded("CIGaussianBlur", ["inputRadius": min(w, h) * (0.001 + 0.022 * soft)])
+        masks.countLimit = 24
+        masks.setObject(mask, forKey: key)
+        return mask.transformed(by: .init(scaleX: e.width / w, y: e.height / h))
     }
 
     private func place(_ image: CIImage?, blend: BlendMode, over bg: CIImage) -> CIImage {
@@ -95,13 +168,14 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
 
     /// Size of a clip on the canvas at transform scale 1.
     static func fitSize(_ clip: Clip, in size: CGSize) -> CGSize {
-        let w = max(clip.media.width * clip.crop[2], 1), h = max(clip.media.height * clip.crop[3], 1)
+        let w = max(clip.upright.width * clip.crop[2], 1), h = max(clip.upright.height * clip.crop[3], 1)
         let k = clip.fill ? max(size.width / w, size.height / h) : min(size.width / w, size.height / h)
         return CGSize(width: w * k, height: h * k)
     }
 
     private func source(_ clip: Clip, scene: RenderScene, frame: FrameSource) -> CIImage? {
         if clip.isImage { return Self.still(clip.media.file, in: scene.folder) }
+        if let s = scene.stand { return s }
         guard let id = scene.tracks[clip.id], let raw = frame(id) else { return nil }
         // Track transforms are y-down; flip into and out of that space.
         let h = raw.extent.height
@@ -115,6 +189,7 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
     static func forget() {
         stills.removeAllObjects()
         masks.removeAllObjects()
+        SceneReader.forget()
         TextRenderer.forget()
         context.clearCaches()
     }
@@ -134,32 +209,65 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
 
     private func picture(_ clip: Clip, local t: Double, duration: Double, size: CGSize, scene: RenderScene, frame: FrameSource)
         -> (image: CIImage?, source: CIImage?) {
-        guard var i = source(clip, scene: scene, frame: frame) else { return (nil, nil) }
-        let e = i.extent
-        if clip.crop != [0, 0, 1, 1] {
-            i = i.cropped(to: CGRect(x: e.minX + e.width * clip.crop[0], y: e.minY + e.height * (1 - clip.crop[1] - clip.crop[3]),
-                                     width: e.width * clip.crop[2], height: e.height * clip.crop[3]))
-        }
-        i = i.moved(-i.extent.minX, -i.extent.minY)
-        // Scale first so every later pass works on canvas-sized pixels.
-        let fit = Self.fitSize(clip, in: size), k = max(fit.width / max(i.extent.width, 1), 0.0001)
-        let box = CGRect(origin: .zero, size: fit)
-        i = i.transformed(by: CGAffineTransform(scaleX: k, y: fit.height / max(i.extent.height, 1)), highQualityDownsample: k < 0.5).cropped(to: box)
-        if clip.flipH || clip.flipV { i = i.turned(sx: clip.flipH ? -1 : 1, sy: clip.flipV ? -1 : 1, about: box.mid) }
+        guard let raw = source(clip, scene: scene, frame: frame) else { return (nil, nil) }
+        // Scale first so every later pass works on as many pixels as are shown.
+        let whole = Self.fitSize(clip, in: size), d = Self.detail(clip, raw.extent.size, whole, fine: scene.fine), fit = CGSize(width: whole.width * d, height: whole.height * d), box = CGRect(origin: .zero, size: fit)
+        var i = Self.shaped(raw, clip, fit)
+        let shape = "\(clip.media.file)\(clip.crop)\(clip.flipH)\(clip.flipV)\(clip.turns ?? 0)\(clip.straighten ?? 0)", moment = clip.isImage ? shape : "\(clip.id)\(shape)\(t)" + (scene.stand.map { "\(ObjectIdentifier($0).hashValue)" } ?? "")
         if let key = clip.chroma { i = ColorEngine.chroma(i, key) }
         let backdrop = i
-        if clip.cutout { i = person.cut(i, still: clip.isImage ? "\(clip.media.file)\(clip.crop)\(fit)\(clip.flipH)\(clip.flipV)" : nil, object: clip.cutoutObject == true) }
-        i = ColorEngine.adjust(i, clip.adjust, time: t)
-        i = ColorEngine.look(i, clip.look, clip.lookAmount)
+        if let b = clip.beauty, !b.isIdentity { i = Craft.beauty(i, b, reader.faces(in: backdrop, key: moment, still: clip.isImage)) }
+        if clip.cutout { i = person.cut(i, still: clip.isImage ? "\(shape)\(fit)" : nil, object: clip.cutoutObject == true, fine: scene.fine) }
+        i = ColorEngine.adjust(i, clip.adjust, time: t) { [reader, person] in
+            // A photo's own depth covers all of it, so the maps follow the crop.
+            if clip.isImage { return reader.photo(raw, key: clip.media.file, file: scene.folder.appendingPathComponent((clip.original ?? clip.media).file)).changed { Self.shaped($0, clip, fit) } }
+            return reader.video(backdrop, key: moment) { person.people(in: $0) }
+        }
+        i = ColorEngine.look(i, clip.look, clip.lookAmount, time: t)
         if clip.mask.shape != .none { i = masked(i, clip.mask, box) }
 
         let tr = clip.transform(at: t), pose = Animations.pose(clip, at: t, duration: duration)
-        if pose.blur > 0.01 { i = i.apply("CIGaussianBlur", ["inputRadius": pose.blur * min(size.width, size.height) * 0.06]) }
-        i = i.moved(-box.midX, -box.midY).transformed(by: matrix(tr, pose, size)).opacity(tr.opacity * pose.opacity)
+        if pose.blur > 0.01 { i = i.apply("CIGaussianBlur", ["inputRadius": pose.blur * min(size.width, size.height) * 0.06 * d]) }
+        i = i.moved(-box.midX, -box.midY).transformed(by: CGAffineTransform(scaleX: 1 / d, y: 1 / d).concatenating(Self.matrix(tr, pose, size)), highQualityDownsample: tr.scale * pose.scale / d < 0.5)
+            .opacity(tr.opacity * pose.opacity)
         return (i, backdrop)
     }
 
-    private func matrix(_ t: Transform2D, _ p: Pose, _ size: CGSize) -> CGAffineTransform {
+    /// How finely a clip is worked on, where 1 is its size on the canvas before it is moved. The same all along a zoom, so nothing in the picture flickers.
+    static func detail(_ clip: Clip, _ raw: CGSize, _ fit: CGSize, fine: Bool) -> Double {
+        let most = clip.keyframes.map(\.value.scale).max() ?? clip.transform.scale
+        // Smaller than the canvas: less to work out, but enough left to find faces and people in.
+        if most < 1 { return min(max(most, 640 / min(fit.width, fit.height)), 1) }
+        guard fine, most > 1.02 else { return 1 }
+        let has = ((clip.turns ?? 0) % 2 == 0 ? raw.width : raw.height) * clip.crop[2] / fit.width, room = (14_000_000 / (fit.width * fit.height)).squareRoot()
+        return max(min(most, has, room), 1)
+    }
+
+    /// Turned, straightened, cropped, sized to the canvas and flipped, in that order.
+    static func shaped(_ source: CIImage, _ clip: Clip, _ fit: CGSize) -> CIImage {
+        let e = source.extent, m = mapping(clip, e.size, fit), box = CGRect(origin: .zero, size: fit)
+        return source.moved(-e.minX, -e.minY).transformed(by: m, highQualityDownsample: hypot(m.a, m.b) < 0.5).cropped(to: box)
+    }
+
+    /// Where a point of the source, in its own pixels from the bottom left, lands in the clip's box of size `fit`.
+    static func mapping(_ clip: Clip, _ source: CGSize, _ fit: CGSize) -> CGAffineTransform {
+        let turns = ((clip.turns ?? 0) % 4 + 4) % 4, w = turns % 2 == 0 ? source.width : source.height, h = turns % 2 == 0 ? source.height : source.width
+        var m = CGAffineTransform(translationX: -source.width / 2, y: -source.height / 2).concatenating(CGAffineTransform(rotationAngle: -Double(turns) * .pi / 2))
+        if let a = clip.straighten, abs(a) > 0.01 {
+            let r = abs(a) * .pi / 180, long = max(w / h, h / w), k = cos(r) + long * sin(r)
+            m = m.concatenating(CGAffineTransform(rotationAngle: -a * .pi / 180)).concatenating(CGAffineTransform(scaleX: k, y: k))
+        }
+        // From the middle of the whole picture to the bottom left of the part that is kept.
+        let c = clip.crop
+        m = m.concatenating(CGAffineTransform(translationX: w / 2 - w * c[0], y: h / 2 - h * (1 - c[1] - c[3])))
+            .concatenating(CGAffineTransform(scaleX: fit.width / max(w * c[2], 1), y: fit.height / max(h * c[3], 1)))
+        if clip.flipH { m = m.concatenating(CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: fit.width, ty: 0)) }
+        if clip.flipV { m = m.concatenating(CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: fit.height)) }
+        return m
+    }
+
+    /// From the middle of an item to its place on the canvas.
+    static func matrix(_ t: Transform2D, _ p: Pose, _ size: CGSize) -> CGAffineTransform {
         let s = t.scale * p.scale
         return CGAffineTransform(translationX: size.width * (0.5 + t.x + p.dx), y: size.height * (0.5 - t.y - p.dy))
             .rotated(by: -(t.rotation + p.rotation) * .pi / 180).scaledBy(x: s, y: s)
@@ -169,7 +277,7 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
         let tr = item.transform(at: t), pose = Animations.pose(item, at: t, duration: item.duration)
         guard var i = TextRenderer.image(item, canvas: size, at: t, reveal: pose.reveal, detail: tr.scale) else { return nil }
         if pose.blur > 0.01 { i = i.apply("CIGaussianBlur", ["inputRadius": pose.blur * size.height * 0.02]) }
-        return i.transformed(by: matrix(tr, pose, size)).opacity(tr.opacity * pose.opacity)
+        return i.transformed(by: Self.matrix(tr, pose, size)).opacity(tr.opacity * pose.opacity)
     }
 
     private func masked(_ i: CIImage, _ m: MaskSettings, _ box: CGRect) -> CIImage {
@@ -227,39 +335,75 @@ nonisolated final class SceneRenderer: @unchecked Sendable {
 /// Removes everything but people, on device.
 nonisolated final class PersonCutout: @unchecked Sendable {
     private let lock = NSLock()
-    private let video: VNGeneratePersonSegmentationRequest = {
+    /// The quick one keeps up with the player. The careful one finds single hairs, for finished videos and pictures.
+    private let video = PersonCutout.request(.balanced)
+    private let careful = PersonCutout.request(.accurate)
+    private static func request(_ level: VNGeneratePersonSegmentationRequest.QualityLevel) -> VNGeneratePersonSegmentationRequest {
         let r = VNGeneratePersonSegmentationRequest()
-        r.qualityLevel = .balanced
+        r.qualityLevel = level
         r.outputPixelFormat = kCVPixelFormatType_OneComponent8
         return r
-    }()
+    }
     private let sequence = VNSequenceRequestHandler()
     private let stills = NSCache<NSString, CIImage>()
 
-    func cut(_ image: CIImage, still key: String?, object: Bool = false) -> CIImage {
-        let mask: CIImage
-        if let key, let hit = stills.object(forKey: key as NSString) { mask = hit } else {
-            guard let m = key == nil && !object ? person(image) : (subject(image) ?? person(image)) else { return image }
+    func cut(_ image: CIImage, still key: String?, object: Bool = false, fine: Bool = false) -> CIImage {
+        var mask: CIImage, rim: CIImage?
+        if let key, let hit = stills.object(forKey: key as NSString) { mask = hit; rim = stills.object(forKey: "rim\(key)" as NSString) } else {
+            guard let m = key == nil && !object ? person(image, fine: fine) : (subject(image) ?? person(image, fine: fine)) else { return image }
             mask = m
-            if let key { stills.setObject(m, forKey: key as NSString) }
+            if let key {
+                if let good = finished(m, image) { (mask, rim) = good }
+                let cost = Int(image.extent.width * image.extent.height)
+                stills.totalCostLimit = 250_000_000
+                stills.setObject(mask, forKey: key as NSString, cost: cost)
+                if let rim { stills.setObject(rim, forKey: "rim\(key)" as NSString, cost: cost * 4) }
+            }
         }
-        return image.apply("CIBlendWithMask", ["inputBackgroundImage": CIImage.empty(), "inputMaskImage": mask])
+        // The rim was worked out once from the photo itself, so it also fits after retouching, which stays away from the edge.
+        return (rim?.composited(over: image) ?? image).apply("CIBlendWithMask", ["inputBackgroundImage": CIImage.empty(), "inputMaskImage": mask])
+    }
+
+    /// A photo stands still, so its edge can be worked out carefully: see `EdgeFinish`.
+    private func finished(_ mask: CIImage, _ photo: CIImage) -> (CIImage, CIImage?)? {
+        let e = photo.extent.integral, raw = CGColorSpaceCreateDeviceGray()
+        guard let i = SceneRenderer.side.createCGImage(photo.clampedToExtent(), from: e, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
+        var level = [UInt8](repeating: 0, count: i.width * i.height)
+        SceneRenderer.side.render(mask.clampedToExtent(), toBitmap: &level, rowBytes: i.width, bounds: e, format: .R8, colorSpace: nil)
+        guard let p = CGDataProvider(data: Data(level) as CFData),
+              let first = CGImage(width: i.width, height: i.height, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: i.width, space: raw, bitmapInfo: [], provider: p, decode: nil, shouldInterpolate: false, intent: .defaultIntent),
+              let good = EdgeFinish.mask(first, photo: i) else { return nil }
+        // Mask values are amounts, not colours, so they are left as they are.
+        return (CIImage(cgImage: good, options: [.colorSpace: NSNull()]).moved(e.minX, e.minY), EdgeFinish.rim(good, photo: i).map { CIImage(cgImage: $0).moved(e.minX, e.minY) })
     }
 
     /// Where people are, as `BodyMap` describes it. Nil when that can't be worked out.
     func map(_ picture: CIImage, still key: String?) -> CIImage? {
         if let key, let hit = stills.object(forKey: "map\(key)" as NSString) { return hit }
-        // Vision would draw the whole picture again by itself, so it gets a small copy.
-        let e = picture.extent, k = min(1, 512 / max(e.width, e.height, 1)), w = max(Int(e.width * k), 16), h = max(Int(e.height * k), 16)
+        guard let map = matte(picture, still: key).map({ BodyMap.make($0, picture.extent) }) else { return nil }
+        if let key { stills.setObject(map, forKey: "map\(key)" as NSString) }
+        return map
+    }
+
+    /// White where people are, or in a photo whatever stands out.
+    func matte(_ picture: CIImage, still key: String?) -> CIImage? {
+        if let key, let hit = stills.object(forKey: "matte\(key)" as NSString) { return hit }
+        let e = picture.extent
+        guard let copy = Self.small(picture, side: key == nil ? 512 : 1024), let mask = key == nil ? person(copy) : subject(copy) ?? person(copy) else { return nil }
+        let full = mask.transformed(by: .init(scaleX: e.width / copy.extent.width, y: e.height / copy.extent.height)).moved(e.minX, e.minY)
+        if let key { stills.setObject(full, forKey: "matte\(key)" as NSString) }
+        return full
+    }
+    func people(in frame: CIImage) -> CIImage? { matte(frame, still: nil) }
+
+    /// Vision would draw the whole picture again by itself, so it gets a small copy.
+    static func small(_ picture: CIImage, side: Double) -> CIImage? {
+        let e = picture.extent, k = min(1, side / max(e.width, e.height, 1)), w = max(Int(e.width * k), 16), h = max(Int(e.height * k), 16)
         var made: CVPixelBuffer?
         CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, [kCVPixelBufferIOSurfacePropertiesKey: [:], kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &made)
         guard let small = made else { return nil }
-        SceneRenderer.context.render(picture.moved(-e.minX, -e.minY).transformed(by: .init(scaleX: Double(w) / e.width, y: Double(h) / e.height)), to: small)
-        let copy = CIImage(cvPixelBuffer: small)
-        guard let mask = key == nil ? person(copy) : subject(copy) ?? person(copy) else { return nil }
-        let map = BodyMap.make(mask.transformed(by: .init(scaleX: e.width / Double(w), y: e.height / Double(h))).moved(e.minX, e.minY), e)
-        if let key { stills.setObject(map, forKey: "map\(key)" as NSString) }
-        return map
+        SceneRenderer.side.render(picture.moved(-e.minX, -e.minY).transformed(by: .init(scaleX: Double(w) / e.width, y: Double(h) / e.height)), to: small)
+        return CIImage(cvPixelBuffer: small)
     }
 
     /// Decides once per clip what to keep, so preview and export always agree.
@@ -291,10 +435,11 @@ nonisolated final class PersonCutout: @unchecked Sendable {
         return m.transformed(by: .init(scaleX: e.width / m.extent.width, y: e.height / m.extent.height)).moved(e.minX, e.minY)
     }
 
-    private func person(_ image: CIImage) -> CIImage? {
+    private func person(_ image: CIImage, fine: Bool = false) -> CIImage? {
         lock.lock()
         defer { lock.unlock() }
-        guard (try? sequence.perform([video], on: image)) != nil, let r = video.results?.first else { return nil }
+        let ask = fine ? careful : video
+        guard (try? sequence.perform([ask], on: image)) != nil, let r = ask.results?.first else { return nil }
         return fit(r.pixelBuffer, to: image.extent)
     }
 
@@ -322,17 +467,21 @@ nonisolated final class SceneInstruction: NSObject, AVVideoCompositionInstructio
     }
 }
 
+/// Draws the frames of a project for the player and for picking out single frames.
 nonisolated final class SceneCompositor: NSObject, AVVideoCompositing, @unchecked Sendable {
-    private let queue = DispatchQueue(label: "scene.compositor", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "scene.compositor", qos: .userInteractive), finishing = DispatchQueue(label: "scene.finish", qos: .userInteractive)
+    /// Frames on their way at the same time: while the graphics chip draws one, the next is made ready.
+    private let slots = DispatchSemaphore(value: 3)
     private let renderer = SceneRenderer()
     private let lock = NSLock()
     private var generation = 0
 
-    let sourcePixelBufferAttributes: [String: any Sendable]? = [
-        kCVPixelBufferPixelFormatTypeKey as String: [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_32BGRA],
-        kCVPixelBufferMetalCompatibilityKey as String: true]
-    let requiredPixelBufferAttributesForRenderContext: [String: any Sendable] = [
-        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferMetalCompatibilityKey as String: true]
+    var sourcePixelBufferAttributes: [String: any Sendable]? {
+        [kCVPixelBufferPixelFormatTypeKey as String: [kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_32BGRA], kCVPixelBufferMetalCompatibilityKey as String: true]
+    }
+    var requiredPixelBufferAttributesForRenderContext: [String: any Sendable] {
+        [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA, kCVPixelBufferMetalCompatibilityKey as String: true]
+    }
 
     func renderContextChanged(_ newRenderContext: AVVideoCompositionRenderContext) {}
 
@@ -347,13 +496,17 @@ nonisolated final class SceneCompositor: NSObject, AVVideoCompositing, @unchecke
                 let image = renderer.render(i.scene, at: request.compositionTime.seconds, size: request.renderContext.size) { id in
                     request.sourceFrame(byTrackID: id).map { CIImage(cvPixelBuffer: $0) }
                 }
-                // Wait for the GPU: a buffer handed over early shows up as a black or torn frame.
                 let target = CIRenderDestination(pixelBuffer: out)
                 target.colorSpace = CGColorSpace(name: CGColorSpace.sRGB)
+                slots.wait()
                 do {
-                    _ = try SceneRenderer.context.startTask(toRender: image, from: CGRect(origin: .zero, size: request.renderContext.size), to: target, at: .zero).waitUntilCompleted()
-                    request.finish(withComposedVideoFrame: out)
-                } catch { request.finish(with: error) }
+                    let task = try SceneRenderer.context.startTask(toRender: image, from: CGRect(origin: .zero, size: request.renderContext.size), to: target, at: .zero)
+                    // The picture is handed over once the graphics chip is done: a buffer that leaves early shows up as a black or torn frame.
+                    finishing.async { [self] in
+                        defer { slots.signal() }
+                        do { _ = try task.waitUntilCompleted(); request.finish(withComposedVideoFrame: out) } catch { request.finish(with: error) }
+                    }
+                } catch { slots.signal(); request.finish(with: error) }
             }
         }
     }

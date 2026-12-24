@@ -37,17 +37,25 @@ import UIKit
         async let j: Void = go("units") { try await units(store, media) }
         async let e: Void = go("styles") { try await styles(media) }
         _ = await (a, c, d, e, h, k, j)
+        await go("craft") { try await craft(media) }
+        await go("photo") { try await photoTools(media) }
+        await go("refocus") { try await refocus(media) }
         await go("preview") { try await preview(store, media) }
         await go("export") { try await export(media) }
         await go("captions") { try await captions(media) }
         await go("features") { try await features(media) }
         await go("formats") { try await formats(media) }
         await go("long") { try await long(store, media) }
+        await go("exportspeed") { try await exportSpeed(media) }
+        if only?.contains("exportparts") == true { await go("exportparts") { try await exportParts(media) } }
+        if only?.contains("exportquality") == true { await go("exportquality") { try await exportQuality(media) } }
         await go("speed") { try await speed(media) }
         await go("start") { try await playStart(store, media) }
         await go("record") { try await record(store, media) }
         await go("layout") { try await layout(store, media, open: open) }
         await go("panels") { try await panels(store, media, open: open) }
+        await go("photoscreens") { try await photoScreens(store, media, open: open) }
+        await go("photospeed") { try await photoSpeed(store, media, open: open) }
         if only?.contains("away") == true { await go("away") { try await away(store, media, open: open) } }
         if only?.contains("smooth") == true { say(String(format: "INFO  first screen %.2fs after launch", start)); await go("smooth") { try await smooth(store, media, open: open, tab: tab) } }
         say(String(format: "DONE in %.1fs, %d failed", Date().timeIntervalSince(began), log.filter { $0.hasPrefix("FAIL") }.count))
@@ -59,7 +67,7 @@ import UIKit
         for p in store.projects where p.name.hasPrefix("Self test") || ids.contains(p.id.uuidString) { store.delete(p) }
         for id in ids where UUID(uuidString: id) != nil { try? files.removeItem(at: ProjectStore.root.appendingPathComponent(id)) }
         if media.deletingLastPathComponent().standardizedFileURL == docs.standardizedFileURL { try? files.removeItem(at: media) }
-        for f in (try? files.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "jpg" || f.lastPathComponent == "selftest.txt" { try? files.removeItem(at: f) }
+        for f in (try? files.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "jpg" || ["selftest.txt", "quality", "cut-quick.png", "cut-careful.png"].contains(f.lastPathComponent) { try? files.removeItem(at: f) }
         for f in (try? files.contentsOfDirectory(at: .temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] where f.lastPathComponent.hasPrefix("st-") { try? files.removeItem(at: f) }
         store.reload()
     }
@@ -70,7 +78,7 @@ import UIKit
         say(String(format: "----  %@ %.1fs", name, Date().timeIntervalSince(t)))
     }
 
-    private static func temp() throws -> URL {
+    static func temp() throws -> URL {
         let u = URL.temporaryDirectory.appendingPathComponent("st-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
@@ -85,8 +93,8 @@ import UIKit
         c.draw(i, in: CGRect(x: -x * Double(i.width), y: -(1 - y) * Double(i.height), width: Double(i.width), height: Double(i.height)))
         return (Int(p[0]), Int(p[1]), Int(p[2]))
     }
-    private static func isRed(_ p: (Int, Int, Int)) -> Bool { p.0 > 180 && p.1 < 80 && p.2 < 80 }
-    private static func isGreen(_ p: (Int, Int, Int)) -> Bool { p.1 > 180 && p.0 < 110 && p.2 < 90 }
+    static func isRed(_ p: (Int, Int, Int)) -> Bool { p.0 > 180 && p.1 < 80 && p.2 < 80 }
+    static func isGreen(_ p: (Int, Int, Int)) -> Bool { p.1 > 180 && p.0 < 110 && p.2 < 90 }
     private static func isBlack(_ p: (Int, Int, Int)) -> Bool { p.0 < 25 && p.1 < 25 && p.2 < 25 }
     private static func frame(_ url: URL, _ t: Double) async throws -> CGImage {
         let g = AVAssetImageGenerator(asset: AVURLAsset(url: url))
@@ -98,21 +106,27 @@ import UIKit
         guard b > a else { return 0 }
         return sqrt(s[a..<b].reduce(0.0) { $0 + Double($1) * Double($1) } / Double(b - a))
     }
-    private nonisolated static func pixels(_ i: CGImage, _ n: Int = 240) -> [UInt8] {
+    nonisolated static func pixels(_ i: CGImage, _ n: Int = 240) -> [UInt8] {
         var px = [UInt8](repeating: 0, count: n * n * 4)
         let c = CGContext(data: &px, width: n, height: n, bitsPerComponent: 8, bytesPerRow: n * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
         c.draw(i, in: CGRect(x: 0, y: 0, width: n, height: n))
         return px
     }
     /// Mean absolute difference per channel, 0...255.
-    private nonisolated static func diff(_ a: CGImage, _ b: CGImage) -> Double {
+    /// How solid a picture is on average. Anything but 1 comes out too bright or too dark further on.
+    nonisolated static func opacity(_ i: CIImage) -> Double {
+        var p = [Float](repeating: 0, count: 4)
+        SceneRenderer.context.render(i.apply("CIAreaAverage", ["inputExtent": CIVector(cgRect: i.extent)]), toBitmap: &p, rowBytes: 16, bounds: CGRect(x: 0, y: 0, width: 1, height: 1), format: .RGBAf, colorSpace: nil)
+        return Double(p[3])
+    }
+    nonisolated static func diff(_ a: CGImage, _ b: CGImage) -> Double {
         let p = pixels(a), q = pixels(b)
         var t = 0
         p.withUnsafeBufferPointer { x in q.withUnsafeBufferPointer { y in for i in 0..<x.count { t += abs(Int(x[i]) - Int(y[i])) } } }
         return Double(t) / Double(p.count)
     }
     /// Share of pixels that visibly changed. Fairer than the mean for thin frames and scattered particles.
-    private nonisolated static func changed(_ a: CGImage, _ b: CGImage) -> Double {
+    nonisolated static func changed(_ a: CGImage, _ b: CGImage) -> Double {
         let p = pixels(a), q = pixels(b)
         var n = 0
         p.withUnsafeBufferPointer { x in q.withUnsafeBufferPointer { y in
@@ -121,7 +135,7 @@ import UIKit
         return Double(n * 4) / Double(p.count)
     }
     /// Runs `work` over `items` on several cores and keeps the order.
-    private nonisolated static func spread<T: Sendable, R: Sendable>(_ items: [T], _ work: @escaping @Sendable (T) -> R) async -> [R] {
+    nonisolated static func spread<T: Sendable, R: Sendable>(_ items: [T], _ work: @escaping @Sendable (T) -> R) async -> [R] {
         let size = max(1, (items.count + 5) / 6)
         return await withTaskGroup(of: (Int, [R]).self) { g in
             for from in stride(from: 0, to: items.count, by: size) {
@@ -133,7 +147,7 @@ import UIKit
             return out.sorted { $0.0 < $1.0 }.flatMap(\.1)
         }
     }
-    private static func sheet(_ name: String, _ tiles: [(String, CGImage)]) {
+    static func sheet(_ name: String, _ tiles: [(String, CGImage)]) {
         let cols = 8, w = 150.0, rows = (tiles.count + cols - 1) / cols
         let r = UIGraphicsImageRenderer(size: CGSize(width: Double(cols) * w, height: Double(rows) * (w + 16)), format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }())
         let d = r.jpegData(withCompressionQuality: 0.85) { c in
@@ -210,9 +224,11 @@ import UIKit
         var q = Project(); q.ratio = .r1x1; q.clips = [clip(detail)]; q.clips[0].fill = true
         let ref = try await shot(q), base = CIImage(cgImage: ref)
         func made(_ c: CIImage) -> CGImage { SceneRenderer.context.createCGImage(c, from: base.extent)! }
-        var dead: [String] = [], tiles: [(String, CGImage)] = []
+        var dead: [String] = [], tiles: [(String, CGImage)] = [], thin: [String] = []
+        func solid(_ n: String, _ i: CIImage) { let a = opacity(i); if abs(a - 1) > 0.02 { thin.append(n + String(format: " %.2f", a)) } }
         for n in Effects.groups.flatMap(\.1) + Overlays.particles + Overlays.frames + Overlays.washes {
             let v = [0.12, 0.37, 0.8].map { made(Effects.apply(n, to: base, time: $0, amount: 0.8)) }
+            solid(n, Effects.apply(n, to: base, time: 0.37, amount: 0.8))
             // Thin lines change few pixels a lot, a soft blur changes many a little; either counts.
             if v.allSatisfy({ changed($0, ref) < 0.002 && diff($0, ref) < 0.5 }) { dead.append(n) }
             tiles.append((n, v[1]))
@@ -223,9 +239,11 @@ import UIKit
         tiles = Look.all.map { ($0.name, made(ColorEngine.look(base, $0.name, 1))) }
         dead = tiles.filter { diff($0.1, ref) < 0.5 }.map(\.0)
         check("all \(tiles.count) looks change the picture", dead.isEmpty, dead.joined(separator: ", ")); sheet("looks", tiles)
-        tiles = AdjustKey.allCases.map { k in var a = Adjustments(); a[k] = 0.6; return (k.rawValue, made(ColorEngine.adjust(base, a, time: 0.3))) }
+        tiles = AdjustKey.allCases.filter { !$0.needsDepth }.map { k in var a = Adjustments(); a[k] = 0.6; return (k.rawValue, made(ColorEngine.adjust(base, a, time: 0.3))) }
         dead = tiles.filter { diff($0.1, ref) < 0.3 }.map(\.0)
         check("all \(tiles.count) adjustments change the picture", dead.isEmpty, dead.joined(separator: ", ")); sheet("adjust", tiles)
+        for l in Look.all { solid(l.name, ColorEngine.look(base, l.name, 1)) }
+        for k in AdjustKey.allCases where !k.needsDepth { var a = Adjustments(); a[k] = 0.6; solid(k.rawValue, ColorEngine.adjust(base, a, time: 0.3)) }
         let other = made(base.apply("CIHueAdjust", ["inputAngle": 2.2]).oriented(.upMirrored)), second = CIImage(cgImage: other)
         dead = []; tiles = []; var ends: [String] = []
         let small = CGRect(x: 0, y: 0, width: 160, height: 160), z = 160 / base.extent.width
@@ -259,7 +277,9 @@ import UIKit
             var z = q; var o = clip(photo); o.fill = true; o.blend = b; z.overlays = [o]
             tiles.append((b.title, try await shot(z)))
             if b != .normal, diff(tiles.last!.1, tiles[0].1) < 0.5 { dead.append(b.rawValue) }
+            solid(b.title, SceneRenderer().render(RenderScene(project: z, folder: f), at: 0.4, size: CGSize(width: 240, height: 240)) { _ in nil })
         }
+        check("effects, looks, adjustments and blending leave the picture solid", thin.isEmpty, thin.joined(separator: ", "))
         check("all blend modes differ from normal", dead.isEmpty, dead.joined(separator: ", ")); sheet("blends", tiles)
         tiles = TextPreset.all.map { p in var t = TextItem(text: "Hello there", start: 0, style: p.style); t.style.size = 0.2; t.words = [CaptionWord(text: "Hello", start: 0, end: 1), CaptionWord(text: "there", start: 1, end: 2)]; var z = q; z.texts = [t]
             return (p.id, SceneRenderer.context.createCGImage(SceneRenderer().render(RenderScene(project: z, folder: f), at: 0.4, size: CGSize(width: 480, height: 480)) { _ in nil }, from: CGRect(x: 0, y: 0, width: 480, height: 480))!) }
@@ -287,6 +307,16 @@ import UIKit
         let e1 = try await frame(url, 0); check("very first frame is red", isRed(pixel(e1, 0.5, 0.5)), "\(pixel(e1, 0.5, 0.5))")
         let sound = try await AudioLab.samples(url, rate: 8000)
         check("export has sound", rms(sound, 0.3..<1.5, 8000) > 0.02, String(format: "%.3f", rms(sound, 0.3..<1.5, 8000)))
+        // An encoder that stops answering: once, the export starts over by itself; if it stays that way, it says so instead of waiting forever.
+        FramePress.patience = 1; FramePress.jam.withLock { $0 = 40 }
+        defer { FramePress.patience = 30; FramePress.jam.withLock { $0 = nil } }
+        let again = try await Exporter().video(p, folder: f, settings: s) { v in if v == 0 { FramePress.jam.withLock { $0 = nil } } }
+        let whole = try await AVURLAsset(url: again).load(.duration).seconds
+        FramePress.jam.withLock { $0 = 40 }
+        var told = ""
+        do { _ = try await Exporter().video(p, folder: f, settings: s) { _ in } } catch { told = error is FramePress.Stuck ? error.localizedDescription : "\(error)" }
+        FramePress.patience = 30; FramePress.jam.withLock { $0 = nil }
+        check("a stuck export starts over, and gives up with a message", abs(whole - p.duration) < 0.12 && told.hasPrefix("The video couldn't"), "\(whole) s, \(told)")
         // Cut-only timeline: check the cut lands on time, and reverse order, freeze curve length.
         var c = Project(); c.clips = [clip(a)]; c.clips[0].speedCurve = SpeedCurve.presets[0]
         s.hevc = false; s.shortSide = 480; s.fps = 24
@@ -299,11 +329,24 @@ import UIKit
         let g = try await Exporter().gif(c, folder: f) { _ in }
         let src = CGImageSourceCreateWithURL(g as CFURL, nil)!
         check("gif", CGImageSourceGetCount(src) > 10, "\(CGImageSourceGetCount(src)) frames")
-        let ex = Exporter()
-        let job = Task { try await ex.video(p, folder: f, settings: ExportSettings()) { _ in } }
-        try await Task.sleep(for: .milliseconds(300)); ex.cancel()
-        let c0 = Date()
-        do { _ = try await job.value; check("cancel export", false, "finished anyway") } catch { check("cancel export", Date().timeIntervalSince(c0) < 3 && error is CancellationError, "\(error)") }
+        // Whatever the export is doing at that moment, cancelling ends it at once.
+        var slow: [String] = [], longest = 0.0
+        let b0 = Date(); try? FileManager.default.removeItem(at: try await Exporter().video(p, folder: f, settings: ExportSettings()) { _ in })
+        let usual = Date().timeIntervalSince(b0) * 1000
+        for n in 0..<12 {
+            let ex = Exporter(), job = Task { try await ex.video(p, folder: f, settings: ExportSettings()) { _ in } }, wait = Int(10 + usual * 0.85 * pow(Double(n) / 11, 1.5))
+            try await Task.sleep(for: .milliseconds(wait)); ex.cancel()
+            let c0 = Date()
+            do {
+                _ = try await withTimeout(6) { try await job.value }
+                slow.append("finished anyway after \(wait) ms")
+            } catch {
+                let took = Date().timeIntervalSince(c0); longest = max(longest, took)
+                if took > 1.5 || !(error is CancellationError) { slow.append("after \(wait) ms: \(took) s, \(error)") }
+            }
+        }
+        let left = (try? FileManager.default.contentsOfDirectory(at: .temporaryDirectory, includingPropertiesForKeys: nil))?.filter { $0.lastPathComponent.hasPrefix("export-") && $0.pathExtension == "mp4" && $0 != url && $0 != cu && $0 != again }.count ?? 0
+        check("an export can be cancelled at any moment", slow.isEmpty && left == 0, slow.isEmpty ? String(format: "within %.2f s, at 12 moments of a %.1f s export", longest, usual / 1000) + (left > 0 ? ", \(left) files left" : "") : slow.joined(separator: "; "))
     }
 
     private static func audio(_ m: URL) async throws {
@@ -417,12 +460,12 @@ import UIKit
 
     /// Frames the live player really hands to the screen. Export alone can't show this.
     private static func preview(_ store: ProjectStore, _ m: URL) async throws {
-        for kind in ["video", "photo", "mixed", "title only over photo"] {
+        // A photo has no player: its own stage is checked in `photoScreens`.
+        for kind in ["video", "mixed", "title only over photo"] {
             var p = Project(); p.name = "Self test"
             let f = ProjectStore.folder(p.id)
             defer { try? FileManager.default.removeItem(at: f) }
             let a = try await MediaKit.add(m.appendingPathComponent("a.mp4"), to: f), i = try await MediaKit.add(m.appendingPathComponent("detail.jpg"), to: f)
-            p.isPhoto = kind == "photo"
             p.clips = kind == "video" ? [clip(a)] : kind == "mixed" ? [clip(i), clip(a), clip(i)] : [clip(i)]
             if kind.hasPrefix("title") { p.texts = [TextItem(text: "Hi", start: 0)] }
             let e = EditorModel(project: p, store: store), out = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
@@ -482,6 +525,7 @@ import UIKit
 
     /// Latest on-screen frames, reported by `probe`.
     static var frames: [String: CGRect] = [:]
+    static var owners: [String: UUID] = [:]
     /// Effect and look thumbnails drawn so far.
     static var tiles = 0
     static weak var live: EditorModel?
@@ -490,8 +534,8 @@ import UIKit
     /// Opens the real editor for every shape in the media folder and measures it with each kind of panel up.
     private static func layout(_ store: ProjectStore, _ m: URL, open: @escaping (Project?) -> Void) async throws {
         // The picker route takes longer per file, so it covers the shapes that matter most.
-        let picker = ProcessInfo.processInfo.arguments.contains("-viapicker"), few = ["p1080x1920.jpg", "p600x2400.jpg", "p2400x600.jpg", "v1080x1920.mp4", "v1920x1080.mp4", "v1080x1080.mp4"]
-        let names = try FileManager.default.contentsOfDirectory(atPath: m.path).filter { $0.range(of: #"^[pv]\d+x\d+\.(jpg|mp4)$"#, options: .regularExpression) != nil && (!picker || few.contains($0)) }.sorted()
+        let picker = ProcessInfo.processInfo.arguments.contains("-viapicker"), few = ["v1080x1920.mp4", "v1920x1080.mp4", "v1080x1080.mp4"]
+        let names = try FileManager.default.contentsOfDirectory(atPath: m.path).filter { $0.range(of: #"^v\d+x\d+\.mp4$"#, options: .regularExpression) != nil && (!picker || few.contains($0)) }.sorted()
         let watch = [(UIResponder.keyboardDidShowNotification, true), (UIResponder.keyboardDidHideNotification, false)].map { name, up in
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { n in
                 let r = up ? n.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect ?? .null : .null
@@ -523,7 +567,7 @@ import UIKit
             e.panel = nil
         }
         for n in names {
-            var p = Project(); p.name = "Self test"; p.isPhoto = n.hasSuffix("jpg")
+            var p = Project(); p.name = "Self test"
             p.clips = [clip(try await MediaKit.add(m.appendingPathComponent(n), to: ProjectStore.folder(p.id)))]
             frames = [:]; live = nil; began = Date()
             open(p)
@@ -538,6 +582,17 @@ import UIKit
         check("editor fits the screen in all \(count) states", bad.isEmpty && count == names.count * states.count, bad.isEmpty ? "\(names.count) files x \(states.count) states on \(w.map { "\(Int($0.bounds.width))x\(Int($0.bounds.height)), top \(Int($0.safeAreaInsets.top)), bottom \(Int($0.safeAreaInsets.bottom))" } ?? "")" : bad.joined(separator: " | "))
         say(String(format: "INFO  picture and layout settled after %.2fs at the median, %.2fs at most", waits.sorted()[waits.count / 2], waits.max()!))
         say("INFO  keyboard up in \(typed) of \(names.count); picture sizes: " + sizes.joined(separator: ", "))
+    }
+
+    /// The rows on the screen from top to bottom. Sliders in a scrolling list only count where they show.
+    static func rows(_ frames: [String: CGRect]) -> [(key: String, value: CGRect)] {
+        let rows = frames.filter { $0.key.hasPrefix("row ") }.sorted { $0.value.minY < $1.value.minY }
+        guard let pane = frames["pane"] else { return rows.map { ($0.key, $0.value) } }
+        return rows.compactMap { k, r in
+            guard k.hasPrefix("row slider"), pane.insetBy(dx: -1, dy: -400).contains(r) else { return (k, r) }
+            let c = r.intersection(pane)
+            return c.height > 1 ? (k, c) : nil
+        }
     }
 
     /// Opens every panel in every situation it can appear in and makes sure no row covers another.
@@ -562,7 +617,7 @@ import UIKit
         open(p)
         for _ in 0..<120 where live == nil || frames["bottom"] == nil { try await Task.sleep(for: .milliseconds(50)) }
         guard let e = live, let w = window() else { return check("panels: the editor opened", false) }
-        let still: [Panel] = [.animate, .looks, .adjust, .chroma, .mask, .crop, .transform, .blend, .keyframes], moving = [.speed, .volume] + still
+        let still: [Panel] = [.animate, .styles, .looks, .adjust, .retouch, .chroma, .mask, .crop, .transform, .blend, .keyframes], moving = [.speed, .volume] + still
         let runs: [(String, Selection?, [Panel])] = [
             ("project", nil, [.canvas, .background, .effects, .looks, .adjust, .stickers, .designs, .captions, .transcript, .speech, .sounds, .transition(plain.id)]),
             ("video", .clip(plain.id), moving), ("edited video", .clip(edited.id), moving), ("photo", .clip(photo.id), still), ("overlay", .overlay(over.id), still),
@@ -578,14 +633,14 @@ import UIKit
                 // The last panel reports its rows until it has slid away.
                 var quiet = 0
                 for _ in 0..<60 where quiet < 4 {
-                    frames = frames.filter { !$0.key.hasPrefix("row ") }
+                    frames = frames.filter { !$0.key.hasPrefix("row ") && $0.key != "pane" }
                     try await Task.sleep(for: .milliseconds(70))
                     quiet = frames.contains { $0.key.hasPrefix("row ") } ? 0 : quiet + 1
                 }
                 e.panel = q
                 var last = frames, same = 0
                 for _ in 0..<40 where same < 5 { try await Task.sleep(for: .milliseconds(50)); same = frames == last ? same + 1 : 0; last = frames }
-                let rows = frames.filter { $0.key.hasPrefix("row ") }.sorted { $0.value.minY < $1.value.minY }
+                let rows = Self.rows(frames)
                 for (n, a) in rows.enumerated() {
                     if a.value.minX < -0.5 || a.value.maxX > w.bounds.width + 0.5 { bad.append("\(what) \(q): \(a.key) is wider than the screen") }
                     for b in rows[(n + 1)...] {
@@ -594,8 +649,10 @@ import UIKit
                     }
                 }
                 count += 1; seen += rows.count
+                photograph("\(what): \(q)")
             }
         }
+        bind("album-panels")
         open(nil)
         for _ in 0..<60 where live != nil { try await Task.sleep(for: .milliseconds(50)) }
         for x in store.projects where x.name == "Self test" { store.delete(x) }
@@ -603,7 +660,32 @@ import UIKit
         check("no row covers another in \(count) panels", bad.isEmpty && seen > 100, bad.isEmpty ? "\(seen) rows measured" : "\(bad.count) faults, first: " + bad.prefix(8).joined(separator: " | "))
     }
 
-    private static func window() -> UIWindow? { UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first }
+    /// With `-album`, small pictures of every screen a test visits, on sheets to look through afterwards.
+    private static var album: [(String, CGImage)] = []
+    static func photograph(_ name: String) {
+        guard ProcessInfo.processInfo.arguments.contains("-album"), let w = window() else { return }
+        let f = UIGraphicsImageRendererFormat(), box = CGRect(x: 0, y: 0, width: w.bounds.width * 0.62, height: w.bounds.height * 0.62)
+        f.scale = 1
+        if let i = UIGraphicsImageRenderer(bounds: box, format: f).image(actions: { _ in w.drawHierarchy(in: box, afterScreenUpdates: false) }).cgImage { album.append((name, i)) }
+    }
+    static func bind(_ name: String) {
+        for (n, from) in stride(from: 0, to: album.count, by: 14).enumerated() {
+            let part = album[from..<min(from + 14, album.count)], w = Double(album[0].1.width) + 6, h = Double(album[0].1.height) + 18, f = UIGraphicsImageRendererFormat()
+            f.scale = 1
+            let d = UIGraphicsImageRenderer(size: CGSize(width: w * 7, height: h * 2), format: f).jpegData(withCompressionQuality: 0.8) { c in
+                UIColor.darkGray.setFill(); c.fill(CGRect(x: 0, y: 0, width: w * 7, height: h * 2))
+                for (i, p) in part.enumerated() {
+                    let x = Double(i % 7) * w, y = Double(i / 7) * h
+                    UIImage(cgImage: p.1).draw(at: CGPoint(x: x, y: y + 16))
+                    (p.0 as NSString).draw(at: CGPoint(x: x + 4, y: y), withAttributes: [.font: UIFont.systemFont(ofSize: 12), .foregroundColor: UIColor.white])
+                }
+            }
+            try? d.write(to: URL.documentsDirectory.appendingPathComponent("\(name)-\(n + 1).jpg"))
+        }
+        album = []
+    }
+
+    static func window() -> UIWindow? { UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first }
 
     /// Whether a real frame is on screen, filling the picture's place.
     static func showing(_ e: EditorModel, _ w: UIWindow) -> Bool {
@@ -788,6 +870,9 @@ import UIKit
             let t = Double(n) / 4, d = diff(try await frame(url, t), try await MediaKit.frame(v, at: t.truncatingRemainder(dividingBy: v.duration), in: f))
             if d > worst { worst = d; at0 = t }
         }
+        // The export may be done while another app is still in front.
+        while UIApplication.shared.applicationState != .active { try await Task.sleep(for: .milliseconds(200)) }
+        try await Task.sleep(for: .milliseconds(500))
         if let ed = live, let w = window() {
             let paused = !ed.playing, from = ed.playhead
             ed.play()
@@ -893,7 +978,10 @@ import UIKit
         // Effects that follow people are tried on the drawn dancer, everything else on a photo.
         let size = rect.size, dancer = [Effects.bestMoment, 0.4].map { SceneRenderer.context.createCGImage(SampleScene.picture(size, at: $0), from: rect)! }
         let mask = [Effects.bestMoment, 0.4].map { SceneRenderer.context.createCGImage(BodyMap.make(SampleScene.mask(size, at: $0), rect), from: rect)! }
-        let made = await spread(EffectTemplates.all) { t in
+        // The system has to build a new program for every picture that is measured this way, so each kind of layer is measured once.
+        var seen: Set<String> = [], measured: Set<String> = []
+        for t in EffectTemplates.all where !seen.isSuperset(of: t.steps.map(\.name)) { measured.insert(t.name); seen.formUnion(t.steps.map(\.name)) }
+        let made = await spread(EffectTemplates.all) { [measured] t in
             let body = t.steps.contains { EffectTemplates.uses($0.name).contains("m") }, from = body ? dancer : [ref, ref]
             func at(_ time: Double, _ n: Int) -> CGImage { SceneRenderer.context.createCGImage(Effects.apply(t.name, to: CIImage(cgImage: from[n]), time: time, amount: 0.7) { _ in CIImage(cgImage: mask[n]) }, from: rect)! }
             // Endings only happen at the end.
@@ -901,11 +989,14 @@ import UIKit
             let flat = v.contains { let p = pixels($0); return stride(from: 0, to: p.count, by: 4).allSatisfy { abs(Int(p[$0]) - Int(p[0])) < 4 } }
             // A round is three seconds, so the first and the last picture must meet.
             let jump = t.steps.contains { EffectTemplates.uses($0.name).contains("t") } ? diff(at(0, 0), at(2.999, 0)) - diff(at(0, 0), at(1.0 / 12, 0)) : 0
-            return (name: t.name, frames: v, moved: max(changed(v[0], from[0]), changed(v[1], from[1]), changed(v[2], from[0])), soft: max(diff(v[0], from[0]), diff(v[1], from[1])), flat: flat, mark: v.map { pixels($0, 24) }, jump: jump)
+            let solid = !measured.contains(t.name) ? 1 : opacity(Effects.apply(t.name, to: CIImage(cgImage: from[0]), time: Effects.bestMoment, amount: 0.7) { _ in CIImage(cgImage: mask[0]) })
+            return (name: t.name, solid: solid, frames: v, moved: max(changed(v[0], from[0]), changed(v[1], from[1]), changed(v[2], from[0])), soft: max(diff(v[0], from[0]), diff(v[1], from[1])), flat: flat, mark: v.map { pixels($0, 24) }, jump: jump)
         }
         let dead = made.filter { $0.moved < 0.003 && $0.soft < 0.5 }.map(\.name), flat = made.filter(\.flat).map(\.name), jumps = made.filter { m in m.jump > 6 && EffectTemplates.index[m.name]?.category != "Open and close" }.sorted { $0.jump > $1.jump }
         check("all \(made.count) effect templates change the picture", dead.isEmpty, dead.joined(separator: ", "))
         check("no effect template wipes out the picture", flat.isEmpty, flat.joined(separator: ", "))
+        let thin = made.filter { abs($0.solid - 1) > 0.02 }.map { $0.name + String(format: " %.2f", $0.solid) }
+        check("effect templates leave the picture solid", thin.isEmpty, thin.isEmpty ? "\(measured.count) measured for \(seen.count) kinds of layers" : thin.joined(separator: ", "))
         say("INFO  \(jumps.count) effects don't come round smoothly in 3 seconds: " + jumps.prefix(150).map { String(format: "%@ %.0f", $0.name, $0.jump) }.joined(separator: ", "))
         strips("fx", made.map { ($0.name, [$0.frames[0]]) }); strips("fx-late", made.map { ($0.name, [$0.frames[1]]) })
         var twins: [String] = []
@@ -993,7 +1084,7 @@ import UIKit
     }
 
     private static func demo(_ store: ProjectStore, _ m: URL, photo: Bool) async throws -> Project {
-        var p = Project(); p.name = photo ? "Demo photo" : "Demo"
+        var p = Project(); p.name = photo ? "Self test demo photo" : "Self test demo"
         for old in store.projects where old.name == p.name { store.delete(old) }
         let f = ProjectStore.folder(p.id)
         // `-file name` opens that one file, for checking layouts at different shapes.

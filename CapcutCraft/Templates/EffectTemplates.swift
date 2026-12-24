@@ -42,7 +42,7 @@ nonisolated enum EffectTemplates {
     static let categories = EffectRecipes.table.map(\.0)
     static let index = Dictionary(all.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
     /// Every name a layer can have.
-    static let known = Set(Look.all.map(\.name)).union(Effects.groups.flatMap(\.1)).union(Overlays.all).union(Kernels.info.keys)
+    static let known = Set(Look.all.map(\.name)).union(Effects.groups.flatMap(\.1)).union(Overlays.all).union(Kernels.info.keys).union(Craft.effectNames)
 
     /// The layers of an effect. A layer of someone's own mix can be any ready-made effect.
     static func steps(_ name: String, mix: [EffectLayer]? = nil) -> [EffectTemplate.Step] {
@@ -66,6 +66,7 @@ nonisolated enum EffectTemplates {
         for n in ["Shake", "Zoom pulse", "Swing", "Strobe", "Glitch", "Slices", "RGB split", "VHS", "Light leak", "Flash", "Film grain", "Old film", "Frame jitter", "Night vision", "Colour cycle", "Wave", "Push in", "Drift"] { u[n] = ["k", "t"] }
         for n in Overlays.particles + Drawings.names { u[n] = ["k", "t", "a"] }
         for n in ["Emoji rain", "Date stamp"] { u[n] = ["k", "t"] }
+        for n in Craft.effectNames where Craft.moves(n) { u[n] = ["k", "t"] }
         for n in Overlays.frames { u[n] = ["k", "a"] }
         return u
     }()

@@ -42,8 +42,22 @@ nonisolated struct Look: Sendable {
     var warmth = 0.0, tint = 0.0, saturation = 1.0, contrast = 1.0, lift = 0.0, fade = 0.0
     var shadow: (Double, Double, Double) = (0, 0, 0)
     var light: (Double, Double, Double) = (0, 0, 0)
+    /// One of CraftKit's looks, which can also have grain, a vignette and glowing highlights.
+    var kit: String?
 
-    static let all: [Look] = [
+    static let all: [Look] = own + shared.map { Look(name: $0.0, group: $0.1, kit: $0.2) }
+
+    private static let shared: [(String, String, String)] = [
+        ("Amber 200", "Film", "film.amber"), ("Cool 400", "Film", "film.cool"), ("Faded 800", "Film", "film.faded"), ("Expired", "Film", "film.expired"),
+        ("Peach glow", "Portrait", "portrait.peach"), ("Cool porcelain", "Portrait", "portrait.porcelain"), ("Rosy", "Portrait", "portrait.rosy"), ("Golden", "Portrait", "portrait.golden"),
+        ("Dusk", "Mood", "mood.dusk"), ("Soft haze", "Mood", "mood.haze"), ("Velvet", "Mood", "mood.velvet"), ("Moss", "Mood", "mood.moss"),
+        ("Ember", "Cinema", "cinema.ember"), ("Night city", "Cinema", "cinema.night"), ("Dune", "Cinema", "cinema.desert"), ("Silver retained", "Cinema", "cinema.bleach"),
+        ("Vivid pop", "Vivid", "vivid.pop"), ("Tropic", "Vivid", "vivid.tropic"), ("Punchy", "Vivid", "vivid.crisp"), ("Candy", "Vivid", "vivid.candy"),
+        ("Instant print", "Retro", "retro.instant"), ("Warm seventies", "Retro", "retro.seventies"), ("Sun washed", "Retro", "retro.sunwashed"), ("Cross tint", "Retro", "retro.cross"),
+        ("Silver gelatin", "Mono", "mono.silver"), ("Charcoal", "Mono", "mono.charcoal"), ("Old sepia", "Mono", "mono.sepia"), ("High key mono", "Mono", "mono.highkey"), ("Selenium", "Mono", "mono.selenium"),
+    ]
+
+    private static let own: [Look] = [
         Look(name: "Clean", group: "Natural", saturation: 1.08, contrast: 1.06, lift: 0.02),
         Look(name: "Daylight", group: "Natural", warmth: 0.04, saturation: 1.1, lift: 0.04),
         Look(name: "Linen", group: "Natural", warmth: 0.05, saturation: 0.82, contrast: 0.94, lift: 0.04, fade: 0.05),
@@ -109,8 +123,9 @@ nonisolated enum ColorEngine {
         return ["inputCubeDimension": n, "inputCubeData": data]
     }
 
-    static func look(_ image: CIImage, _ name: String?, _ amount: Double) -> CIImage {
+    static func look(_ image: CIImage, _ name: String?, _ amount: Double, time: Double = 0) -> CIImage {
         guard let name, let look = Look.byName[name], amount > 0.01 else { return image }
+        if let id = look.kit { return Craft.look(image, id, amount, time: time) }
         let graded = image.apply("CIColorCube", cube("look:" + name) {
             let c = look.map($0, $1, $2)
             return (c.0, c.1, c.2, 1)
@@ -118,36 +133,30 @@ nonisolated enum ColorEngine {
         return amount >= 0.995 ? graded : image.mixed(with: graded, amount)
     }
 
-    static func adjust(_ input: CIImage, _ a: Adjustments, time: Double) -> CIImage {
+    /// `depth` finds out what is near and what is far, for the sliders that need it.
+    static func adjust(_ input: CIImage, _ a: Adjustments, time: Double, depth: (() -> Craft.Depth?)? = nil) -> CIImage {
         guard !a.isIdentity else { return input }
-        var i = input
         let e = input.extent
-        if a[.exposure] != 0 { i = i.apply("CIExposureAdjust", ["inputEV": a[.exposure] * 1.6]) }
+        var i = Craft.tone(input, a)
         if a[.temperature] != 0 || a[.tint] != 0 {
             i = i.apply("CITemperatureAndTint", [
                 "inputNeutral": CIVector(x: 6500 + a[.temperature] * 2600, y: a[.tint] * 70),
                 "inputTargetNeutral": CIVector(x: 6500, y: 0)])
         }
-        if a[.brightness] != 0 || a[.contrast] != 0 || a[.saturation] != 0 {
-            i = i.apply("CIColorControls", ["inputBrightness": a[.brightness] * 0.28,
-                                            "inputContrast": 1 + a[.contrast] * 0.5,
+        if a[.contrast] != 0 || a[.saturation] != 0 {
+            i = i.apply("CIColorControls", ["inputBrightness": 0, "inputContrast": 1 + a[.contrast] * 0.5,
                                             "inputSaturation": 1 + a[.saturation]])
         }
         if a[.vibrance] != 0 { i = i.apply("CIVibrance", ["inputAmount": a[.vibrance]]) }
         if a[.hue] != 0 { i = i.apply("CIHueAdjust", ["inputAngle": a[.hue] * .pi]) }
-        if a[.highlights] != 0 || a[.shadows] != 0 {
-            i = i.apply("CIToneCurve", ["inputPoint0": CIVector(x: 0, y: 0),
-                                        "inputPoint1": CIVector(x: 0.25, y: 0.25 + a[.shadows] * 0.13),
-                                        "inputPoint2": CIVector(x: 0.5, y: 0.5),
-                                        "inputPoint3": CIVector(x: 0.75, y: 0.75 + a[.highlights] * 0.13),
-                                        "inputPoint4": CIVector(x: 1, y: 1)])
-        }
         if a.hasCurve {
             var p: [String: Any] = [:]
             for k in 0..<5 { p["inputPoint\(k)"] = CIVector(x: Double(k) * 0.25, y: a.curve[k]) }
             i = i.apply("CIToneCurve", p)
         }
         if a.hasHSL { i = i.apply("CIColorCube", hslCube(a.hsl)) }
+        if a.mono == true { i = i.apply("CIColorControls", ["inputSaturation": 0, "inputBrightness": 0, "inputContrast": 1]) }
+        if a.hasGrade, let g = a.grade { i = i.apply("CIColorCube", gradeCube(g)) }
         if a[.fade] > 0 {
             let f = a[.fade] * 0.25
             i = i.apply("CIColorMatrix", ["inputRVector": CIVector(x: 1 - f, y: 0, z: 0, w: 0),
@@ -156,13 +165,32 @@ nonisolated enum ColorEngine {
                                           "inputBiasVector": CIVector(x: f, y: f, z: f, w: 0)])
         }
         let side = min(e.width, e.height)
-        if a[.clarity] != 0 {
-            i = i.bounded("CIUnsharpMask", ["inputRadius": side * 0.03, "inputIntensity": a[.clarity] * 0.7])
-        }
-        if a[.sharpen] > 0 { i = i.bounded("CISharpenLuminance", ["inputSharpness": a[.sharpen] * 1.6]) }
+        if a[.clarity] > 0 { i = i.bounded("CIUnsharpMask", ["inputRadius": side * 0.03, "inputIntensity": a[.clarity] * 0.7]) }
+        if a[.clarity] < 0 { i = i.mixed(with: i.bounded("CIGaussianBlur", ["inputRadius": side * 0.012]), -a[.clarity] * 0.6) }
+        if a[.sharpen] > 0 { i = i.bounded("CISharpenLuminance", ["inputSharpness": a[.sharpen] * 1.6, "inputRadius": 1.69 * max(side / 1080, 1)]) }
+        // Before the vignette and grain, so nothing blurs those.
+        i = Craft.adjust(i, a, time: time, depth: depth)
         if a[.vignette] > 0 { i = vignette(i, a[.vignette]) }
         if a[.grain] > 0 { i = grain(i, a[.grain], time) }
         return i.cropped(to: e)
+    }
+
+    /// Shadows, middle and highlights each lean towards a colour, and each can be darker or brighter.
+    private static func gradeCube(_ g: [ColorPush]) -> [String: Any] {
+        let push = g.map { p -> (Double, Double, Double, Double) in
+            let k = (0..<3).map { min(max(abs((p.hue + [0, 2.0 / 3, 1.0 / 3][$0]).truncatingRemainder(dividingBy: 1) * 6 - 3) - 1, 0), 1) }, y = 0.2126 * k[0] + 0.7152 * k[1] + 0.0722 * k[2]
+            return ((k[0] - y) * p.strength * 0.4, (k[1] - y) * p.strength * 0.4, (k[2] - y) * p.strength * 0.4, p.light * 0.28)
+        }
+        return cube("grade:\(g)") { r, g, b in
+            let y = 0.2126 * r + 0.7152 * g + 0.0722 * b, part = [(1 - y) * (1 - y), 4 * y * (1 - y) * 0.75, y * y]
+            var c = [r, g, b]
+            for n in 0..<min(push.count, 3) {
+                // Black stays black and white stays white, or nearly.
+                let w = part[n] * (n == 0 ? min(y * 5 + 0.25, 1) : n == 2 ? min((1 - y) * 5 + 0.25, 1) : 1)
+                c[0] += (push[n].0 + push[n].3) * w; c[1] += (push[n].1 + push[n].3) * w; c[2] += (push[n].2 + push[n].3) * w
+            }
+            return (min(max(c[0], 0), 1), min(max(c[1], 0), 1), min(max(c[2], 0), 1), 1)
+        }
     }
 
     static func vignette(_ i: CIImage, _ amount: Double) -> CIImage {
@@ -172,10 +200,12 @@ nonisolated enum ColorEngine {
     }
 
     static func grain(_ i: CIImage, _ amount: Double, _ time: Double) -> CIImage {
-        let seed = (time * 24).rounded(.down)
+        let seed = (time * 24).rounded(.down), size = max(min(i.extent.width, i.extent.height) / 1080, 1)
         let k = amount * 0.35
         let noise = CIFilter(name: "CIRandomGenerator")!.outputImage!
             .moved(-(seed * 137).truncatingRemainder(dividingBy: 4000), -(seed * 71).truncatingRemainder(dividingBy: 4000))
+            // Grains as large as they look at 1080p, so a 4K video or a large photo doesn't lose them.
+            .transformed(by: .init(scaleX: size, y: size))
             .apply("CIColorMatrix", ["inputRVector": CIVector(x: k, y: 0, z: 0, w: 0),
                                      "inputGVector": CIVector(x: k, y: 0, z: 0, w: 0),
                                      "inputBVector": CIVector(x: k, y: 0, z: 0, w: 0),
