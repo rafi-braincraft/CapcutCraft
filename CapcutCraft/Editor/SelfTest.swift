@@ -67,7 +67,7 @@ import UIKit
         for p in store.projects where p.name.hasPrefix("Self test") || ids.contains(p.id.uuidString) { store.delete(p) }
         for id in ids where UUID(uuidString: id) != nil { try? files.removeItem(at: ProjectStore.root.appendingPathComponent(id)) }
         if media.deletingLastPathComponent().standardizedFileURL == docs.standardizedFileURL { try? files.removeItem(at: media) }
-        for f in (try? files.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "jpg" || ["selftest.txt", "quality", "cut-quick.png", "cut-careful.png"].contains(f.lastPathComponent) { try? files.removeItem(at: f) }
+        for f in (try? files.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? [] where f.pathExtension == "jpg" || ["selftest.txt", "faults.txt", "quality", "cut-quick.png", "cut-careful.png"].contains(f.lastPathComponent) { try? files.removeItem(at: f) }
         for f in (try? files.contentsOfDirectory(at: .temporaryDirectory, includingPropertiesForKeys: nil)) ?? [] where f.lastPathComponent.hasPrefix("st-") { try? files.removeItem(at: f) }
         store.reload()
     }
